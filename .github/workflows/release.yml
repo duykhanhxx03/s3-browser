@@ -1,0 +1,145 @@
+# Builds every platform on its own OS and collects the files on a GitHub release.
+#
+# Pushing a version tag (1.0.9) creates a draft release to review and publish.
+# Running it by hand for an existing tag adds only the files that release is
+# missing; nothing already attached is replaced.
+name: Release
+
+on:
+  push:
+    tags: ["[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build, e.g. 1.0.8
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    # The oldest Ubuntu supported: it sets the glibc floor of the Linux build.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - name: Tag matches the crate version
+        run: grep -qxF "version = \"$TAG\"" Cargo.toml
+      - uses: Swatinem/rust-cache@v2
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Start MinIO
+        run: bash scripts/minio-dev.sh start --large
+      # The S3 suites skip themselves when no server answers, which would look
+      # exactly like passing.
+      - name: MinIO is up
+        run: curl -sf http://127.0.0.1:9000/minio/health/live
+      - run: cargo test --workspace --locked
+
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - uses: Swatinem/rust-cache@v2
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev python3-pil
+      - run: cargo build --release --locked -p s3browser
+      - name: Package
+        run: |
+          mkdir dist
+          cp target/release/s3browser "dist/s3browser-$TAG-linux-x86_64"
+          bash scripts/build-deb.sh "$TAG" target/release/s3browser dist
+      - uses: actions/upload-artifact@v7
+        with: { name: linux, path: dist/*, if-no-files-found: error }
+
+  windows:
+    runs-on: windows-2022
+    env:
+      # Without it the exe needs the Visual C++ Redistributable.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p s3browser --target x86_64-pc-windows-msvc
+      - run: cargo install cargo-packager --version 0.11.8 --locked
+      - name: Package
+        run: |
+          cargo packager --release -p s3browser --target x86_64-pc-windows-msvc --formats nsis
+          out=target/x86_64-pc-windows-msvc/release
+          mkdir dist
+          cp "$out/s3browser.exe" "dist/s3browser-$TAG-windows-x64.exe"
+          cp "$out/s3browser_${TAG}_x64-setup.exe" dist/
+      - uses: actions/upload-artifact@v7
+        with: { name: windows, path: dist/*, if-no-files-found: error }
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p s3browser
+      - run: cargo install cargo-packager --version 0.11.8 --locked
+      # The bundle is re-signed before it goes into the DMG: the linker's own
+      # signature covers a lone binary and is invalid inside a bundle. Ad-hoc
+      # only, so Gatekeeper still objects; see docs/PACKAGING.md.
+      - name: Package
+        run: |
+          cargo packager --release -p s3browser --formats app
+          mkdir dist stage
+          cp target/release/s3browser "dist/s3browser-$TAG-macos-arm64"
+          mv target/release/*.app stage/
+          codesign --force --deep --sign - stage/*.app
+          codesign --verify --deep --strict stage/*.app
+          ln -s /Applications stage/Applications
+          hdiutil create -volname "S3 Browser" -srcfolder stage -format UDZO \
+            "dist/s3browser_${TAG}_aarch64.dmg"
+      - uses: actions/upload-artifact@v7
+        with: { name: macos, path: dist/*, if-no-files-found: error }
+
+  release:
+    needs: [test, linux, windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { path: dist, merge-multiple: true }
+      - name: Attach files
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 ||
+            gh release create "$TAG" --verify-tag --draft --title "$TAG" --generate-notes
+          have=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          for file in dist/*; do
+            name=$(basename "$file")
+            if grep -qxF "$name" <<<"$have"; then
+              echo "already attached: $name"
+            else
+              gh release upload "$TAG" "$file"
+            fi
+          done
