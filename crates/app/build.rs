@@ -7,11 +7,13 @@
 //! `resources/windows/s3browser.rc` for the full story.
 
 fn main() {
-    #[cfg(target_os = "windows")]
-    embed_icon();
+    // The target, not the host: `cfg!` in a build script describes the machine
+    // doing the building, which is the wrong question when cross-compiling.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_icon();
+    }
 }
 
-#[cfg(target_os = "windows")]
 fn embed_icon() {
     let rc_file = std::path::Path::new("resources/windows/s3browser.rc");
     println!("cargo:rerun-if-changed={}", rc_file.display());
