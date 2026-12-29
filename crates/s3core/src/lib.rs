@@ -779,6 +779,64 @@ impl S3Client {
         Ok(())
     }
 
+    /// Replaces an object's contents and keeps the rest of it: headers, user
+    /// metadata, storage class, encryption and tags. `PutObject` on its own
+    /// drops all of those.
+    pub async fn replace_contents(&self, bucket: &str, key: &str, body: Vec<u8>) -> Result<()> {
+        let head = self.head_object(bucket, key).await?;
+        // A provider without tagging must not block the save.
+        let tags = self.object_tags(bucket, key).await.unwrap_or_default();
+
+        let checksum = crc32_base64(&body);
+        let mut req = self
+            .inner
+            .put_object()
+            .bucket(bucket)
+            .key(key)
+            .checksum_crc32(checksum)
+            .set_content_type(head.content_type.clone())
+            .set_cache_control(head.cache_control.clone())
+            .set_content_disposition(head.content_disposition.clone())
+            .body(body.into());
+        for (name, value) in &head.metadata {
+            req = req.metadata(name, value);
+        }
+        if let Some(class) = &head.storage_class {
+            req = req.set_storage_class(Some(StorageClass::from(class.as_str())));
+        }
+        match head.encryption.as_deref() {
+            Some("aws:kms") => {
+                req = req.server_side_encryption(ServerSideEncryption::AwsKms);
+                if let Some(key_id) = &head.kms_key_id {
+                    req = req.ssekms_key_id(key_id);
+                }
+            }
+            Some("AES256") => req = req.server_side_encryption(ServerSideEncryption::Aes256),
+            _ => {}
+        }
+        req.send()
+            .await
+            .with_context(|| format!("PutObject failed for s3://{bucket}/{key}"))?;
+
+        if !tags.is_empty() {
+            self.set_object_tags(bucket, key, &tags).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether something already answers to `key`: an object, or for a key
+    /// ending in `/`, anything beneath it. A token that may not look counts as
+    /// no, since refusing would block writes it is allowed to make.
+    pub async fn is_taken(&self, bucket: &str, key: &str) -> bool {
+        if key.ends_with('/') {
+            self.list_flat_page(bucket, key, None)
+                .await
+                .is_ok_and(|page| !page.entries.is_empty())
+        } else {
+            self.head_object(bucket, key).await.is_ok()
+        }
+    }
+
     /// Reads a byte range. `If-Match` makes the server reject the read if the
     /// object changed since the transfer started, so a resumed download can
     /// never silently stitch together two different versions.
@@ -1637,6 +1695,15 @@ impl S3Client {
         if let Some(class) = &head.storage_class {
             create = create.set_storage_class(Some(StorageClass::from(class.as_str())));
         }
+        // Unlike CopyObject, a multipart copy is a new object: nothing carries
+        // over unless it is named here.
+        create = create
+            .set_content_type(head.content_type.clone())
+            .set_cache_control(head.cache_control.clone())
+            .set_content_disposition(head.content_disposition.clone());
+        for (name, value) in &head.metadata {
+            create = create.metadata(name, value);
+        }
         let upload_id = create
             .send()
             .await
@@ -1734,27 +1801,31 @@ impl S3Client {
         self.delete_object(src_bucket, src_key).await
     }
 
-    /// Copies every key under a prefix to another prefix.
+    /// Copies every key under a prefix to another prefix, in the same bucket or
+    /// another one, deleting each source key once its copy is confirmed if
+    /// `cut` is set.
     ///
-    /// Same shape as [`move_prefix`](Self::move_prefix) without the delete, so a
-    /// partial result leaves the source untouched — the failure mode is a
-    /// half-copied destination, which is recoverable by running it again.
-    pub async fn copy_prefix(
+    /// A partial result leaves every key at the source, the destination or both,
+    /// so running it again is always a safe way to finish.
+    pub async fn transfer_prefix(
         &self,
-        bucket: &str,
-        src_prefix: &str,
-        dst_prefix: &str,
+        (src_bucket, src_prefix): (&str, &str),
+        (dst_bucket, dst_prefix): (&str, &str),
+        cut: bool,
         mut progress: impl FnMut(usize, usize),
     ) -> Result<MoveReport> {
-        if src_prefix == dst_prefix {
-            return Ok(MoveReport::default());
-        }
-        // Copying a prefix into itself would walk keys it is still creating.
-        if dst_prefix.starts_with(src_prefix) {
-            anyhow::bail!("cannot copy {src_prefix} into itself ({dst_prefix})");
+        if src_bucket == dst_bucket {
+            if src_prefix == dst_prefix {
+                return Ok(MoveReport::default());
+            }
+            // Into itself would walk keys it is still creating.
+            if dst_prefix.starts_with(src_prefix) {
+                let verb = if cut { "move" } else { "copy" };
+                anyhow::bail!("cannot {verb} {src_prefix} into itself ({dst_prefix})");
+            }
         }
 
-        let keys = self.list_keys_recursive(bucket, src_prefix).await?;
+        let keys = self.list_keys_recursive(src_bucket, src_prefix).await?;
         let total = keys.len();
         let mut report = MoveReport::default();
         progress(0, total);
@@ -1763,7 +1834,12 @@ impl S3Client {
             let suffix = key.strip_prefix(src_prefix).unwrap_or(key);
             let target = format!("{dst_prefix}{suffix}");
 
-            match self.copy_object(bucket, key, bucket, &target).await {
+            let outcome = if cut {
+                self.move_object(src_bucket, key, dst_bucket, &target).await
+            } else {
+                self.copy_object(src_bucket, key, dst_bucket, &target).await
+            };
+            match outcome {
                 Ok(()) => report.moved += 1,
                 Err(error) => report.errors.push(format!("{key}: {error}")),
             }
@@ -1788,32 +1864,10 @@ impl S3Client {
         bucket: &str,
         src_prefix: &str,
         dst_prefix: &str,
-        mut progress: impl FnMut(usize, usize),
+        progress: impl FnMut(usize, usize),
     ) -> Result<MoveReport> {
-        if src_prefix == dst_prefix {
-            return Ok(MoveReport::default());
-        }
-        // Moving a prefix inside itself would walk keys it is still creating.
-        if dst_prefix.starts_with(src_prefix) {
-            anyhow::bail!("cannot move {src_prefix} into itself ({dst_prefix})");
-        }
-
-        let keys = self.list_keys_recursive(bucket, src_prefix).await?;
-        let total = keys.len();
-        let mut report = MoveReport::default();
-        progress(0, total);
-
-        for (done, key) in keys.iter().enumerate() {
-            let suffix = key.strip_prefix(src_prefix).unwrap_or(key);
-            let target = format!("{dst_prefix}{suffix}");
-
-            match self.move_object(bucket, key, bucket, &target).await {
-                Ok(()) => report.moved += 1,
-                Err(error) => report.errors.push(format!("{key}: {error}")),
-            }
-            progress(done + 1, total);
-        }
-        Ok(report)
+        self.transfer_prefix((bucket, src_prefix), (bucket, dst_prefix), true, progress)
+            .await
     }
 
     pub async fn delete_object(&self, bucket: &str, key: &str) -> Result<()> {

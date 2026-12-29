@@ -144,6 +144,8 @@ impl Journal {
             .flatten())
     }
 
+    /// For a download, the object's ETag. For an upload, a stamp of the local
+    /// file. Either way: the version of the source this job started from.
     pub fn set_etag(&self, id: i64, etag: Option<&str>) -> Result<()> {
         self.connection
             .lock()
@@ -194,6 +196,24 @@ impl Journal {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(parts)
+    }
+
+    /// Forgets a multipart upload entirely, so the next attempt starts a new one.
+    pub fn clear_upload(&self, id: i64) -> Result<()> {
+        self.clear_parts(id)?;
+        self.connection.lock().unwrap().execute(
+            "UPDATE jobs SET upload_id = NULL WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_size(&self, id: i64, size: u64) -> Result<()> {
+        self.connection.lock().unwrap().execute(
+            "UPDATE jobs SET size = ?2 WHERE id = ?1",
+            params![id, size as i64],
+        )?;
+        Ok(())
     }
 
     pub fn clear_parts(&self, job_id: i64) -> Result<()> {

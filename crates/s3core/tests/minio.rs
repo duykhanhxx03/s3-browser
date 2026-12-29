@@ -349,7 +349,7 @@ async fn refuses_to_move_a_prefix_into_itself() {
         .move_prefix("demo-bucket", "a/", "a/b/", |_, _| {})
         .await
         .expect_err("moving a prefix inside itself must be refused");
-    assert!(error.to_string().contains("chính nó"), "{error}");
+    assert!(error.to_string().contains("into itself"), "{error}");
 }
 
 /// Fetches a URL with a raw HTTP/1.1 GET. Enough to prove a presigned URL works
@@ -988,5 +988,93 @@ async fn rewriting_headers_keeps_what_it_was_not_asked_to_change() {
     assert_eq!(head.content_type.as_deref(), Some("text/html"));
     assert_eq!(head.cache_control, None, "cleared, not left behind");
 
+    client.delete_object(bucket, key).await.unwrap();
+}
+
+#[tokio::test]
+async fn transfers_a_prefix_into_another_bucket() {
+    let Some(client) = client_or_skip().await else {
+        return;
+    };
+    let (from, to) = ("demo-bucket", "photos-2026");
+    // The same prefix on both sides: within one bucket that is a no-op, between
+    // two it is the ordinary case of pasting at the root.
+    let prefix = "cross-bucket/";
+    let keys = ["cross-bucket/a.txt", "cross-bucket/deep/b.txt"];
+    for key in keys {
+        client
+            .put_object(from, key, key.as_bytes().to_vec())
+            .await
+            .unwrap();
+    }
+
+    let copied = client
+        .transfer_prefix((from, prefix), (to, prefix), false, |_, _| {})
+        .await
+        .unwrap();
+    assert_eq!((copied.moved, copied.errors.len()), (2, 0));
+    for key in keys {
+        assert!(
+            client.head_object(to, key).await.is_ok(),
+            "{key} not copied"
+        );
+        assert!(client.head_object(from, key).await.is_ok(), "{key} lost");
+    }
+
+    let cut = client
+        .transfer_prefix((from, prefix), (to, "cross-bucket-cut/"), true, |_, _| {})
+        .await
+        .unwrap();
+    assert_eq!((cut.moved, cut.errors.len()), (2, 0));
+    assert!(client.is_taken(to, "cross-bucket-cut/").await);
+    assert!(
+        !client.is_taken(from, prefix).await,
+        "a cut left its source"
+    );
+
+    for key in client
+        .list_keys_recursive(to, "cross-bucket")
+        .await
+        .unwrap()
+    {
+        client.delete_object(to, &key).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn replacing_contents_keeps_headers_and_tags() {
+    let Some(client) = client_or_skip().await else {
+        return;
+    };
+    let (bucket, key) = ("demo-bucket", "replace-tests/page.txt");
+    client
+        .put_object(bucket, key, b"old".to_vec())
+        .await
+        .unwrap();
+    client
+        .set_object_headers(
+            bucket,
+            key,
+            &s3core::ObjectHeaders {
+                content_type: Some("text/x-custom".into()),
+                cache_control: Some("max-age=60".into()),
+                content_disposition: None,
+            },
+        )
+        .await
+        .unwrap();
+    let tags = vec![("team".to_string(), "web".to_string())];
+    client.set_object_tags(bucket, key, &tags).await.unwrap();
+
+    client
+        .replace_contents(bucket, key, b"newer".to_vec())
+        .await
+        .unwrap();
+
+    let head = client.head_object(bucket, key).await.unwrap();
+    assert_eq!(head.size, 5);
+    assert_eq!(head.content_type.as_deref(), Some("text/x-custom"));
+    assert_eq!(head.cache_control.as_deref(), Some("max-age=60"));
+    assert_eq!(client.object_tags(bucket, key).await.unwrap(), tags);
     client.delete_object(bucket, key).await.unwrap();
 }

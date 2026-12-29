@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use gpui::Focusable as _;
 use gpui::{
-    div, ease_out_quint, point, prelude::*, px, uniform_list, AnyElement, App, ClickEvent, Context,
-    CursorStyle, Entity, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, Modifiers,
-    MouseButton, ObjectFit, Pixels, Point, ResizeEdge, SharedString, Subscription, Task,
+    div, ease_out_quint, point, prelude::*, px, relative, uniform_list, AnyElement, App,
+    ClickEvent, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent,
+    Modifiers, MouseButton, ObjectFit, Pixels, Point, ResizeEdge, SharedString, Subscription, Task,
     Transition, TransitionExt, UniformListScrollHandle, Window,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -457,6 +457,8 @@ pub struct Confirm {
     empty_bucket: Option<SharedString>,
     /// Set when a profile is being removed, by index.
     profile: Option<usize>,
+    /// Set when everything under a folder is to become public.
+    publish_folder: Option<String>,
 }
 
 /// The share panel's state. Signing is a request, so the URL arrives after the
@@ -767,6 +769,10 @@ pub struct Bulk {
     /// first: one object with an ACL nobody may change should not stop the other
     /// four hundred and ninety nine.
     failed: Vec<String>,
+    /// Where the keys live. Fixed at the start: read from the screen per key,
+    /// a batch followed the user into whichever bucket they opened next.
+    client: S3Client,
+    bucket: SharedString,
     op: BulkOp,
     running: bool,
 }
@@ -1171,7 +1177,22 @@ pub struct Browser {
     connect_task: Option<Task<()>>,
     listing_task: Option<Task<()>>,
     paging_task: Option<Task<()>>,
+    /// Signing in, assuming a role, testing a connection: at most one matters at
+    /// a time, and a new one supersedes the last.
+    ///
+    /// Nothing that *writes* belongs in a slot. Dropping a task cancels its
+    /// request, so a delete or a rename stored here was aborted halfway by the
+    /// next unrelated click. Writes are detached instead.
     op_task: Option<Task<()>>,
+    inspect_task: Option<Task<()>>,
+    share_task: Option<Task<()>>,
+    buckets_task: Option<Task<()>>,
+    /// Bumped whenever the client is replaced, so an answer from the previous
+    /// account is never written into this one's state.
+    session: u64,
+    /// The bucket `bucket_versioned`, `capabilities`, the thumbnails and the
+    /// inspector describe.
+    described_bucket: Option<SharedString>,
     /// The handoff fetch's own slot. It used to share `op_task`, which meant any
     /// other operation cancelled the download and left nothing to say so.
     open_task: Option<Task<()>>,
@@ -1366,7 +1387,15 @@ impl Browser {
             .unwrap_or_default();
         let profiles = store
             .as_ref()
-            .and_then(|store| store.load().ok())
+            .map(|store| {
+                store.load().unwrap_or_else(|error| {
+                    // The next save replaces the file, so keep what is there:
+                    // one bad character should not cost every profile.
+                    eprintln!("[s3browser] error: {error:#}");
+                    _ = std::fs::copy(store.path(), store.path().with_extension("json.broken"));
+                    Vec::new()
+                })
+            })
             .unwrap_or_default();
 
         // The queue lives next to the profiles so unfinished transfers come back
@@ -1484,6 +1513,11 @@ impl Browser {
             listing_task: None,
             paging_task: None,
             op_task: None,
+            inspect_task: None,
+            share_task: None,
+            buckets_task: None,
+            session: 0,
+            described_bucket: None,
             open_task: None,
             update: None,
             update_task: None,
@@ -1605,6 +1639,71 @@ impl Browser {
         }
     }
 
+    /// Drops everything that was read through the client being replaced.
+    ///
+    /// Other tabs included: a listing from one account whose buttons act through
+    /// another is a delete aimed at the wrong data.
+    fn reset_session(&mut self) {
+        self.session += 1;
+        self.generation += 1;
+        let id = self.tabs[self.active_tab].id;
+        self.tabs = vec![Tab {
+            id,
+            state: TabState::default(),
+        }];
+        self.active_tab = 0;
+        self.bucket = None;
+        self.prefix.clear();
+        self.path_dirty = true;
+        self.entries.clear();
+        self.visible.clear();
+        self.selection.clear();
+        self.cursor = None;
+        self.anchor = None;
+        self.continuation = None;
+        self.loading = false;
+        self.loading_more = false;
+        self.search = None;
+        self.completing = None;
+        self.listing_task = None;
+        self.paging_task = None;
+        self.search_task = None;
+        self.complete_task = None;
+        self.buckets_task = None;
+        self.clipboard = None;
+        self.confirm = None;
+        self.share = None;
+        self.previewing = None;
+        self.preview_task = None;
+        self.acl_popup_open = false;
+        self.caps_cache.clear();
+        self.capabilities = None;
+        self.leave_bucket();
+    }
+
+    /// Forgets what was known about the bucket on screen. Object keys repeat
+    /// between buckets, so none of this may outlive the move to another one.
+    fn leave_bucket(&mut self) {
+        self.described_bucket = None;
+        self.bucket_versioned = false;
+        self.caps_task = None;
+        self.inspector = None;
+        self.inspect_task = None;
+        self.thumbnails.clear();
+        self.thumb_task = None;
+    }
+
+    /// Makes the per-bucket state describe `bucket`, asking only if it does not
+    /// already: the answer is the same for every prefix inside one bucket.
+    fn describe_bucket(&mut self, bucket: &SharedString, cx: &mut Context<Self>) {
+        if self.described_bucket.as_ref() == Some(bucket) {
+            return;
+        }
+        self.leave_bucket();
+        self.described_bucket = Some(bucket.clone());
+        self.refresh_versioning(bucket.clone(), cx);
+    }
+
     fn connect(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(stored) = self.profiles.get(index).cloned() else {
             return;
@@ -1638,9 +1737,7 @@ impl Browser {
         self.buckets_cached = cached.is_some();
         self.client = None;
         self.buckets.clear();
-        self.bucket = None;
-        self.entries.clear();
-        self.visible.clear();
+        self.reset_session();
         self.connecting = true;
         self.status = format!("Connecting to {}…", stored.name).into();
 
@@ -1855,12 +1952,20 @@ impl Browser {
         self.completing = None;
         self.complete_task = None;
 
-        // Only when the bucket actually changes: this costs a request, and it is
-        // the same answer for every prefix inside one bucket.
-        if self.bucket.as_ref() != Some(&bucket) {
-            self.bucket_versioned = false;
-            self.refresh_versioning(bucket.clone(), cx);
+        // The page in flight belongs to the prefix being left, and its answer is
+        // dropped as stale before it could clear this flag itself.
+        self.loading_more = false;
+        self.paging_task = None;
+
+        // The path box stays usable above a dialog. What was asked about is not
+        // where we are going, and a yes would act on the new place.
+        if self.bucket.as_ref() != Some(&bucket) || self.prefix != prefix {
+            if self.confirm.as_ref().is_some_and(|c| c.profile.is_none()) {
+                self.confirm = None;
+            }
         }
+
+        self.describe_bucket(&bucket, cx);
         // Reached by name or by `--open`, it still belongs in the list — the
         // sidebar was empty while the user was plainly inside a bucket.
         if !self.buckets.contains(&bucket) {
@@ -1988,6 +2093,32 @@ impl Browser {
         self.paging_task = Some(task);
     }
 
+    /// Shows the result of a write to `bucket`/`prefix`.
+    ///
+    /// Reloads only if that is still the place on screen: the write may have
+    /// taken minutes, and pulling someone back out of wherever they went since
+    /// loses their selection. Background tabs there reload when next shown.
+    fn refresh_location(&mut self, bucket: &str, prefix: &str, cx: &mut Context<Self>) {
+        for tab in &mut self.tabs {
+            let state = &mut tab.state;
+            if state.bucket.as_ref().is_some_and(|b| b.as_ref() == bucket)
+                && state.prefix == prefix
+                && state.search.is_none()
+            {
+                state.entries.clear();
+                state.visible.clear();
+                state.continuation = None;
+            }
+        }
+        if self.bucket.as_ref().is_some_and(|b| b.as_ref() == bucket) && self.prefix == prefix {
+            self.open(
+                SharedString::from(bucket.to_string()),
+                prefix.to_string(),
+                cx,
+            );
+        }
+    }
+
     fn listing_summary(&self) -> SharedString {
         if let Some(completing) = self.completing.as_ref() {
             return locale::text_with(
@@ -2105,7 +2236,15 @@ impl Browser {
         // A tab that has a place but nothing in it has never been loaded, or was
         // switched away from mid-load. Either way it needs the request now; a
         // tab that already has rows must not spend one.
-        if self.entries.is_empty() {
+        if let Some(bucket) = self.bucket.clone() {
+            self.describe_bucket(&bucket, cx);
+        }
+        if self.search.is_some() {
+            // The page it was waiting for was abandoned with the tab, so a scan
+            // that was still running has to ask for it again.
+            self.status = self.search_summary();
+            self.scan_page(cx);
+        } else if self.entries.is_empty() {
             if let Some(bucket) = self.bucket.clone() {
                 let prefix = self.prefix.clone();
                 self.open(bucket, prefix, cx);
@@ -2290,14 +2429,25 @@ impl Browser {
     fn start_bulk(
         &mut self,
         what: &'static str,
+        (client, bucket): (S3Client, SharedString),
         keys: Vec<String>,
         op: BulkOp,
         cx: &mut Context<Self>,
     ) {
-        if keys.is_empty() || self.client.is_none() || self.bucket.is_none() {
+        if keys.is_empty() {
             return;
         }
-        if matches!(&op, BulkOp::Acl(_)) {
+        // Replacing the running batch would drop the rest of it without a word.
+        if self.bulk.is_some() {
+            self.fail(Failure::known(
+                locale::text("bulk.already_running"),
+                String::new(),
+                None,
+            ));
+            cx.notify();
+            return;
+        }
+        if self.bucket.as_ref() == Some(&bucket) && matches!(&op, BulkOp::Acl(_)) {
             if let Some(failure) = self.acl_unavailable_failure() {
                 self.fail(failure);
                 cx.notify();
@@ -2309,6 +2459,8 @@ impl Browser {
             keys,
             done: 0,
             failed: Vec::new(),
+            client,
+            bucket,
             op,
             running: true,
         });
@@ -2319,14 +2471,14 @@ impl Browser {
 
     /// Does one key, then queues the next.
     fn bulk_step(&mut self, cx: &mut Context<Self>) {
-        let (Some(client), Some(bucket), Some(bulk)) =
-            (self.client.clone(), self.bucket.clone(), self.bulk.as_ref())
-        else {
+        let Some(bulk) = self.bulk.as_ref() else {
             return;
         };
         if !bulk.running {
             return;
         }
+        let (client, bucket) = (bulk.client.clone(), bulk.bucket.clone());
+        let bulk_bucket = bucket.clone();
         let Some(key) = bulk.keys.get(bulk.done).cloned() else {
             // Nothing left. Say how it went, once, rather than per key.
             return self.finish_bulk(cx);
@@ -2369,7 +2521,7 @@ impl Browser {
                     }
                 }
                 if let Some(support) = acl_support_downgrade {
-                    this.mark_acl_support(support);
+                    this.mark_acl_support(&bulk_bucket, support);
                 }
                 this.status = this.bulk_summary();
                 this.bulk_step(cx);
@@ -2455,6 +2607,10 @@ impl Browser {
         self.anchor = None;
         self.continuation = None;
         self.loading = false;
+        self.loading_more = false;
+        self.paging_task = None;
+        self.completing = None;
+        self.complete_task = None;
         self.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
 
         self.search = Some(Search {
@@ -2960,7 +3116,7 @@ impl Browser {
         };
 
         let listing = Tokio::spawn(cx, async move { client.list_buckets_detailed().await });
-        self.op_task = Some(cx.spawn(async move |this, cx| {
+        self.buckets_task = Some(cx.spawn(async move |this, cx| {
             let outcome = listing.await;
             _ = this.update(cx, |this, cx| {
                 match outcome {
@@ -3071,6 +3227,12 @@ impl Browser {
     /// One predicate for both ways in. The rows went grey and the palette kept
     /// running the very same two commands, in the same words — greying a row
     /// while ⌘K still fires it is not a block, it is a rumour.
+    /// Whether there is anything to browse. A client counts without a profile:
+    /// signing in through SSO makes one and saves nothing.
+    fn has_session(&self) -> bool {
+        !self.profiles.is_empty() || self.client.is_some()
+    }
+
     fn sidebar_blocked(&self) -> Option<&'static str> {
         sidebar_blocked_reason(self.client.is_some() || self.connecting)
     }
@@ -3300,7 +3462,7 @@ impl Browser {
             let outcome = creating.await;
             _ = this.update(cx, |this, cx| {
                 match outcome {
-                    Ok(Ok(_)) => this.open(reopen.0, reopen.1, cx),
+                    Ok(Ok(_)) => this.refresh_location(&reopen.0, &reopen.1, cx),
                     Ok(Err(error)) => this.report(format!("{error:?}")),
                     Err(error) => this.report(locale::text_with(
                         "error.task_join",
@@ -3310,7 +3472,7 @@ impl Browser {
                 cx.notify();
             });
         });
-        self.op_task = Some(task);
+        task.detach();
     }
 
     /// Creating a bucket makes any remembered list wrong, so the entry goes.
@@ -3342,6 +3504,8 @@ impl Browser {
         let Some(client) = self.client.clone() else {
             return;
         };
+        let session = self.session;
+        let generation = self.generation;
         let creating = Tokio::spawn(cx, async move {
             client.create_bucket(&name).await?;
             let buckets = client.list_buckets().await;
@@ -3351,6 +3515,10 @@ impl Browser {
         let task = cx.spawn(async move |this, cx| {
             let outcome = creating.await;
             _ = this.update(cx, |this, cx| {
+                // Another account is open now; this list is not its list.
+                if this.session != session {
+                    return;
+                }
                 match outcome {
                     Ok(Ok((name, listed))) => {
                         let bucket = SharedString::from(name.clone());
@@ -3377,7 +3545,9 @@ impl Browser {
                         if !this.buckets.contains(&bucket) {
                             this.buckets.push(bucket.clone());
                         }
-                        this.open(bucket, String::new(), cx);
+                        if this.generation == generation {
+                            this.open(bucket, String::new(), cx);
+                        }
                     }
                     Ok(Err(error)) => this.report(format!("{error:?}")),
                     Err(error) => this.report(locale::text_with(
@@ -3388,7 +3558,7 @@ impl Browser {
                 cx.notify();
             });
         });
-        self.op_task = Some(task);
+        task.detach();
     }
 
     /// Learns what this bucket supports, and whether versioning is switched on.
@@ -3454,11 +3624,14 @@ impl Browser {
     /// a probe — otherwise a token that can read a bucket's ACL but not write
     /// one keeps getting the "bucket has ACLs off" message instead of "your
     /// token lacks ACL permission".
-    fn mark_acl_support(&mut self, support: Support) {
-        let Some(bucket) = self.bucket.clone() else {
-            return;
+    fn mark_acl_support(&mut self, bucket: &SharedString, support: Support) {
+        let on_screen = self.described_bucket.as_ref() == Some(bucket);
+        let known = if on_screen {
+            self.capabilities
+        } else {
+            self.caps_cache.get(bucket)
         };
-        let mut capabilities = self.capabilities.unwrap_or(Capabilities {
+        let mut capabilities = known.unwrap_or(Capabilities {
             versioning: Support::Yes,
             tagging: Support::Yes,
             lifecycle: Support::Yes,
@@ -3466,8 +3639,10 @@ impl Browser {
             acl: support,
         });
         capabilities.acl = support;
-        self.capabilities = Some(capabilities);
-        self.caps_cache.insert(&bucket, capabilities);
+        if on_screen {
+            self.capabilities = Some(capabilities);
+        }
+        self.caps_cache.insert(bucket, capabilities);
     }
 
     /// Asks before deleting. Everything here is irreversible in a way the user
@@ -3490,6 +3665,7 @@ impl Browser {
             doomed,
             version: None,
             empty_bucket: None,
+            publish_folder: None,
             profile: None,
         });
         cx.notify();
@@ -3580,14 +3756,18 @@ impl Browser {
         self.op_task = Some(cx.spawn(async move |this, cx| {
             let outcome = polling.await;
             _ = this.update(cx, |this, cx| {
+                // Cancelled while the browser was still open.
+                if this.sso.is_none() {
+                    return;
+                }
                 match outcome {
                     Ok(Ok((token, roles))) => {
                         if let Some(flow) = this.sso.as_mut() {
                             flow.waiting = false;
                             flow.access_token = Some(token);
                             flow.roles = roles;
+                            this.status = locale::text("sso.signed_in_choose_role").into();
                         }
-                        this.status = locale::text("sso.signed_in_choose_role").into();
                     }
                     Ok(Err(error)) => {
                         this.sso = None;
@@ -3646,11 +3826,9 @@ impl Browser {
             _ = this.update(cx, |this, cx| {
                 match outcome {
                     Ok(Ok((client, buckets))) => {
+                        this.reset_session();
                         this.client = Some(client);
                         this.buckets = buckets.into_iter().map(SharedString::from).collect();
-                        this.bucket = None;
-                        this.entries.clear();
-                        this.visible.clear();
                         this.sso = None;
                         this.status = locale::text("sso.signed_in").into();
                     }
@@ -3719,11 +3897,9 @@ impl Browser {
             _ = this.update(cx, |this, cx| {
                 match outcome {
                     Ok(Ok((client, buckets, expires_at))) => {
+                        this.reset_session();
                         this.client = Some(client);
                         this.buckets = buckets.into_iter().map(SharedString::from).collect();
-                        this.bucket = None;
-                        this.entries.clear();
-                        this.visible.clear();
                         // Saying when it runs out matters: everything signed with
                         // this session, presigned URLs included, dies with it.
                         this.status = match expires_at {
@@ -3754,6 +3930,20 @@ impl Browser {
     }
 
     fn open_form(&mut self, kind: FormKind, window: &mut Window, cx: &mut Context<Self>) {
+        // Said now, not after a name has been typed that has nowhere to go.
+        let missing = match kind {
+            FormKind::NewFolder | FormKind::NewBucket if self.client.is_none() => {
+                Some("sidebar.not_connected")
+            }
+            FormKind::NewFolder if self.bucket.is_none() => Some("upload.no_bucket_open"),
+            _ => None,
+        };
+        if let Some(reason) = missing {
+            self.fail(Failure::known(locale::text(reason), String::new(), None));
+            cx.notify();
+            return;
+        }
+
         let editing_profile = match kind {
             FormKind::EditProfile(index) => self.profiles.get(index).cloned(),
             _ => None,
@@ -3912,8 +4102,13 @@ impl Browser {
                     ),
                 };
                 self.form = None;
+                let (Some(client), Some(bucket)) = (self.client.clone(), self.bucket.clone())
+                else {
+                    return;
+                };
                 self.start_bulk(
                     locale::text("form.edit_headers"),
+                    (client, bucket),
                     keys,
                     BulkOp::Headers(headers),
                     cx,
@@ -4273,25 +4468,64 @@ impl Browser {
         match keys.len() {
             0 => {}
             // One object has one set of current values, so it gets them.
-            1 => {
-                let key = keys[0].clone();
-                self.open_form(FormKind::EditHeaders(keys), window, cx);
-                self.prefill_headers(&key, window, cx);
-            }
+            1 => self.edit_headers_of(keys[0].clone(), window, cx),
             _ => self.open_form(FormKind::EditHeaders(keys), window, cx),
         }
     }
 
-    /// Fills the header fields from what the object has now, so an untouched
-    /// field submits the value it is showing rather than removing it.
-    fn prefill_headers(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let head = self
+    /// Opens the editor on one object, asking for its headers first unless the
+    /// inspector already has them. A form opened before they are known shows
+    /// blanks, and submitting a blank removes the header.
+    fn edit_headers_of(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        let known = self
             .inspector
             .as_ref()
             .filter(|inspector| inspector.key == key)
             .and_then(|inspector| inspector.head.clone());
+        if let Some(head) = known {
+            self.open_form(FormKind::EditHeaders(vec![key]), window, cx);
+            return self.prefill_headers(head, window, cx);
+        }
 
-        let Some((form, head)) = self.form.as_ref().zip(head) else {
+        let (Some(client), Some(bucket)) = (self.client.clone(), self.bucket.clone()) else {
+            return;
+        };
+        let generation = self.generation;
+        let target = key.clone();
+        let reading = Tokio::spawn(
+            cx,
+            async move { client.head_object(&bucket, &target).await },
+        );
+        self.op_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let outcome = reading.await;
+            _ = this.update_in(cx, |this, window, cx| {
+                match outcome {
+                    // Somewhere else by now, where this key means another object.
+                    _ if this.generation != generation => return,
+                    Ok(Ok(head)) => {
+                        this.open_form(FormKind::EditHeaders(vec![key]), window, cx);
+                        this.prefill_headers(head, window, cx);
+                    }
+                    Ok(Err(error)) => this.report(format!("{error:?}")),
+                    Err(error) => this.report(locale::text_with(
+                        "error.task_join",
+                        &[("{error}", &error.to_string())],
+                    )),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Fills the header fields from what the object has now, so an untouched
+    /// field submits the value it is showing rather than removing it.
+    fn prefill_headers(
+        &mut self,
+        head: s3core::ObjectHead,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = self.form.as_ref() else {
             return;
         };
         for (label, value) in [
@@ -4318,8 +4552,7 @@ impl Browser {
         else {
             return;
         };
-        self.open_form(FormKind::EditHeaders(vec![key.clone()]), window, cx);
-        self.prefill_headers(&key, window, cx);
+        self.edit_headers_of(key, window, cx);
     }
 
     fn ask_remove_profile(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -4332,6 +4565,7 @@ impl Browser {
             doomed: Vec::new(),
             version: None,
             empty_bucket: None,
+            publish_folder: None,
             profile: Some(index),
         });
         cx.notify();
@@ -4354,9 +4588,7 @@ impl Browser {
         if self.active_profile == Some(index) {
             self.client = None;
             self.buckets.clear();
-            self.bucket = None;
-            self.entries.clear();
-            self.visible.clear();
+            self.reset_session();
             self.active_profile = None;
             self.status = locale::text("profile.removed_active").into();
         } else if let Some(active) = self.active_profile {
@@ -4441,8 +4673,8 @@ impl Browser {
             Command::CheckUpdate => self.check_for_update(true, cx),
             Command::CopyPath => self.copy_location(true, cx),
             Command::CopyKey => self.copy_location(false, cx),
-            Command::AclFolderPrivate => self.set_acl_recursive("private", cx),
-            Command::AclFolderPublic => self.set_acl_recursive("public-read", cx),
+            Command::AclFolderPrivate => self.set_folder_acl("private", cx),
+            Command::AclFolderPublic => self.set_folder_acl("public-read", cx),
             Command::EditText => {
                 if let Some(window) = window {
                     self.start_editing(window, cx);
@@ -4524,6 +4756,9 @@ impl Browser {
         let Some(confirm) = self.confirm.take() else {
             return;
         };
+        if let Some(prefix) = confirm.publish_folder {
+            return self.set_acl_recursive(prefix, "public-read", cx);
+        }
         match (confirm.version, confirm.empty_bucket, confirm.profile) {
             (Some((key, version_id)), _, _) => self.delete_version(key, version_id, cx),
             (_, Some(bucket), _) => self.empty_bucket(bucket, cx),
@@ -4573,7 +4808,7 @@ impl Browser {
                                 None,
                             ));
                         }
-                        this.open(reopen.0, reopen.1, cx);
+                        this.refresh_location(&reopen.0, &reopen.1, cx);
                     }
                     Ok(Err(error)) => this.report(format!("{error:?}")),
                     Err(error) => this.report(locale::text_with(
@@ -4584,7 +4819,7 @@ impl Browser {
                 cx.notify();
             });
         });
-        self.op_task = Some(task);
+        task.detach();
         cx.notify();
     }
 
@@ -4627,7 +4862,7 @@ impl Browser {
                 cx.notify();
             });
         });
-        self.op_task = Some(task);
+        task.detach();
         cx.notify();
     }
 
@@ -4736,7 +4971,7 @@ impl Browser {
                 cx.notify();
             });
         });
-        self.op_task = Some(task);
+        task.detach();
         cx.notify();
     }
 
@@ -4819,6 +5054,11 @@ impl Browser {
         let (Some(client), Some(bucket)) = (self.client.clone(), self.bucket.clone()) else {
             return;
         };
+        // Writes call this when they finish, by which time the panel may be on
+        // another object whose own request must not be cancelled.
+        if self.inspector.as_ref().is_none_or(|i| i.key != key) {
+            return;
+        }
 
         let loaded_key = key.clone();
         let versioned = self.bucket_versioned;
@@ -4852,7 +5092,7 @@ impl Browser {
             head.map(|head| (head, tags, versions, acl))
         });
 
-        self.op_task = Some(cx.spawn(async move |this, cx| {
+        self.inspect_task = Some(cx.spawn(async move |this, cx| {
             let outcome = loading.await;
             _ = this.update(cx, |this, cx| {
                 if let Some(inspector) = this.inspector.as_mut() {
@@ -5084,28 +5324,20 @@ impl Browser {
             locale::text_with("status.saving_name", &[("{name}", &entry_name_of(&key))]).into();
 
         let target = key.clone();
+        let reopen = (bucket.clone(), self.prefix.clone());
         let writing = Tokio::spawn(cx, async move {
-            // `PutObject` writes a new object over the old one, and a new object
-            // has no tags. Reading them first and putting them back is two extra
-            // requests on a save; silently dropping someone's cost-allocation
-            // tags because they fixed a typo is not a trade.
-            let tags = client
-                .object_tags(&bucket, &target)
-                .await
-                .unwrap_or_default();
             client
-                .put_object(&bucket, &target, text.into_bytes())
+                .replace_contents(&bucket, &target, text.into_bytes())
                 .await?;
-            if !tags.is_empty() {
-                client.set_object_tags(&bucket, &target, &tags).await?;
-            }
             anyhow::Ok(())
         });
 
-        self.op_task = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let outcome = writing.await;
             _ = this.update(cx, |this, cx| {
-                if let Some(previewing) = this.previewing.as_mut() {
+                // The preview may have moved to another object by now.
+                let still_open = this.previewing.as_ref().is_some_and(|p| p.key == key);
+                if let Some(previewing) = this.previewing.as_mut().filter(|_| still_open) {
                     previewing.saving = false;
                 }
                 match outcome {
@@ -5115,11 +5347,11 @@ impl Browser {
                             &[("{name}", &entry_name_of(&key))],
                         )
                         .into();
-                        this.previewing = None;
-                        // The size and date on the row are now the old ones.
-                        if let (Some(bucket), prefix) = (this.bucket.clone(), this.prefix.clone()) {
-                            this.open(bucket, prefix, cx);
+                        if still_open {
+                            this.previewing = None;
                         }
+                        // The size and date on the row are now the old ones.
+                        this.refresh_location(&reopen.0, &reopen.1, cx);
                     }
                     Ok(Err(error)) => this.report(format!("{error:?}")),
                     Err(error) => this.report(locale::text_with(
@@ -5129,7 +5361,8 @@ impl Browser {
                 }
                 cx.notify();
             });
-        }));
+        })
+        .detach();
         cx.notify();
     }
 
@@ -5191,7 +5424,7 @@ impl Browser {
         // A per-run subdirectory keeps two objects with the same name from
         // overwriting each other.
         let dir = std::env::temp_dir().join(format!("s3browser-{}", std::process::id()));
-        let path = dir.join(&name);
+        let path = dir.join(transfer::windows_file_name(&name));
 
         let done = std::sync::Arc::new(AtomicU64::new(0));
         let total = std::sync::Arc::new(AtomicU64::new(size));
@@ -5468,6 +5701,7 @@ impl Browser {
             doomed: Vec::new(),
             version: None,
             empty_bucket: Some(bucket),
+            publish_folder: None,
             profile: None,
         });
         cx.notify();
@@ -5485,7 +5719,7 @@ impl Browser {
             async move { client.empty_bucket(&bucket, |_, _| {}).await },
         );
 
-        self.op_task = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let outcome = emptying.await;
             _ = this.update(cx, |this, cx| {
                 match outcome {
@@ -5509,10 +5743,21 @@ impl Browser {
                         &[("{error}", &error.to_string())],
                     )),
                 }
-                this.open(reopen, String::new(), cx);
+                for tab in &mut this.tabs {
+                    if tab.state.bucket.as_ref() == Some(&reopen) {
+                        tab.state.entries.clear();
+                        tab.state.visible.clear();
+                        tab.state.continuation = None;
+                        tab.state.search = None;
+                    }
+                }
+                if this.bucket.as_ref() == Some(&reopen) {
+                    this.open(reopen, String::new(), cx);
+                }
                 cx.notify();
             });
-        }));
+        })
+        .detach();
     }
 
     fn restore_version(&mut self, version_id: String, cx: &mut Context<Self>) {
@@ -5530,7 +5775,7 @@ impl Browser {
             client.restore_version(&bucket, &key, &version_id).await
         });
 
-        self.op_task = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let outcome = restoring.await;
             _ = this.update(cx, |this, cx| {
                 match outcome {
@@ -5546,7 +5791,8 @@ impl Browser {
                 }
                 cx.notify();
             });
-        }));
+        })
+        .detach();
     }
 
     /// Deleting one version removes data permanently, which an ordinary delete
@@ -5567,6 +5813,7 @@ impl Browser {
             doomed: Vec::new(),
             version: Some((version.key, version.version_id)),
             empty_bucket: None,
+            publish_folder: None,
             profile: None,
         });
         cx.notify();
@@ -5582,7 +5829,7 @@ impl Browser {
             client.delete_version(&bucket, &key, &version_id).await
         });
 
-        self.op_task = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let outcome = deleting.await;
             _ = this.update(cx, |this, cx| {
                 match outcome {
@@ -5598,7 +5845,8 @@ impl Browser {
                 }
                 cx.notify();
             });
-        }));
+        })
+        .detach();
     }
 
     fn restore_inspected(&mut self, cx: &mut Context<Self>) {
@@ -5626,7 +5874,7 @@ impl Browser {
             client.restore_object(&bucket, &key, 3).await
         });
 
-        self.op_task = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let outcome = restoring.await;
             _ = this.update(cx, |this, cx| {
                 match outcome {
@@ -5642,24 +5890,14 @@ impl Browser {
                 }
                 cx.notify();
             });
-        }));
+        })
+        .detach();
     }
 
-    /// Applies a canned ACL to every object under the cursor's folder.
-    ///
-    /// The prefix has to be walked first: ACLs live on objects, and a folder is
-    /// a common prefix with no ACL of its own. Bounded by the same caps as a
-    /// deep search, because walking a prefix is the same LIST requests under a
-    /// different name.
-    fn set_acl_recursive(&mut self, canned: &'static str, cx: &mut Context<Self>) {
-        if let Some(failure) = self.acl_unavailable_failure() {
-            self.fail(failure);
-            cx.notify();
-            return;
-        }
-        let (Some(client), Some(bucket)) = (self.client.clone(), self.bucket.clone()) else {
-            return;
-        };
+    /// Changes the permissions of the folder under the cursor, asking first when
+    /// that publishes it: nothing records what the ACLs were, so there is no way
+    /// back.
+    fn set_folder_acl(&mut self, canned: &'static str, cx: &mut Context<Self>) {
         let target = self
             .cursor_position()
             .and_then(|position| self.visible.get(position).copied())
@@ -5669,8 +5907,39 @@ impl Browser {
         let Some(prefix) = target else {
             return;
         };
+        if canned != "public-read" || self.acl_unavailable_failure().is_some() {
+            return self.set_acl_recursive(prefix, canned, cx);
+        }
+        self.confirm = Some(Confirm {
+            title: locale::text_with("acl.publish_title", &[("{prefix}", &prefix)]).into(),
+            detail: locale::text("acl.publish_detail").into(),
+            doomed: Vec::new(),
+            version: None,
+            empty_bucket: None,
+            profile: None,
+            publish_folder: Some(prefix),
+        });
+        cx.notify();
+    }
+
+    /// Applies a canned ACL to every object under `prefix`.
+    ///
+    /// The prefix has to be walked first: ACLs live on objects, and a folder is
+    /// a common prefix with no ACL of its own. Bounded by the same caps as a
+    /// deep search, because walking a prefix is the same LIST requests under a
+    /// different name.
+    fn set_acl_recursive(&mut self, prefix: String, canned: &'static str, cx: &mut Context<Self>) {
+        if let Some(failure) = self.acl_unavailable_failure() {
+            self.fail(failure);
+            cx.notify();
+            return;
+        }
+        let (Some(client), Some(bucket)) = (self.client.clone(), self.bucket.clone()) else {
+            return;
+        };
 
         self.status = locale::text_with("acl.listing_folder", &[("{prefix}", &prefix)]).into();
+        let target = (client.clone(), bucket.clone());
         let listing_bucket = bucket.clone();
         let listing_prefix = prefix.clone();
         let listing = Tokio::spawn(cx, async move {
@@ -5696,7 +5965,7 @@ impl Browser {
             anyhow::Ok((keys, token.is_some()))
         });
 
-        self.op_task = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let outcome = listing.await;
             _ = this.update(cx, |this, cx| {
                 match outcome {
@@ -5716,6 +5985,7 @@ impl Browser {
                         }
                         this.start_bulk(
                             locale::text("bulk.change_permissions"),
+                            target,
                             keys,
                             BulkOp::Acl(canned),
                             cx,
@@ -5729,7 +5999,8 @@ impl Browser {
                 }
                 cx.notify();
             });
-        }));
+        })
+        .detach();
         cx.notify();
     }
 
@@ -5804,8 +6075,12 @@ impl Browser {
                     .map(|inspector| inspector.key.clone()),
             );
         }
+        let (Some(client), Some(bucket)) = (self.client.clone(), self.bucket.clone()) else {
+            return;
+        };
         self.start_bulk(
             locale::text("bulk.change_permissions"),
+            (client, bucket),
             keys,
             BulkOp::Acl(canned),
             cx,
@@ -5834,7 +6109,7 @@ impl Browser {
             client.set_object_tags(&bucket, &key, &remaining).await
         });
 
-        self.op_task = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let outcome = writing.await;
             _ = this.update(cx, |this, cx| {
                 match outcome {
@@ -5847,7 +6122,8 @@ impl Browser {
                 }
                 cx.notify();
             });
-        }));
+        })
+        .detach();
     }
 
     fn add_tag(&mut self, text: String, cx: &mut Context<Self>) {
@@ -5874,7 +6150,7 @@ impl Browser {
             client.set_object_tags(&bucket, &key, &tags).await
         });
 
-        self.op_task = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let outcome = writing.await;
             _ = this.update(cx, |this, cx| {
                 match outcome {
@@ -5887,7 +6163,8 @@ impl Browser {
                 }
                 cx.notify();
             });
-        }));
+        })
+        .detach();
     }
 
     /// Opens the share panel for the one selected object. Folders are excluded:
@@ -5969,7 +6246,7 @@ impl Browser {
             client.presign_get(&bucket, &key, capped).await
         });
 
-        self.op_task = Some(cx.spawn(async move |this, cx| {
+        self.share_task = Some(cx.spawn(async move |this, cx| {
             let outcome = signing.await;
             _ = this.update(cx, |this, cx| {
                 match outcome {
@@ -6206,7 +6483,30 @@ impl Browser {
             return;
         }
 
+        // Search results come from many folders, and landing in one makes equal
+        // names collide: the second would overwrite the first, and a cut would
+        // then delete both originals.
+        let mut names = HashSet::new();
+        if let Some(entry) = clipboard
+            .entries
+            .iter()
+            .find(|entry| !names.insert((entry.is_folder, entry_name_of(&entry.key))))
+        {
+            self.report(locale::text_with(
+                "paste.duplicate_names",
+                &[("{name}", &entry_name_of(&entry.key))],
+            ));
+            return;
+        }
+
+        let reopen = (bucket.clone(), prefix.clone());
         let cut = clipboard.cut;
+        let source = clipboard.bucket.clone();
+        let sources: HashSet<String> = clipboard
+            .entries
+            .iter()
+            .map(|entry| parent_prefix_of(&entry.key).to_string())
+            .collect();
         let source_bucket = clipboard.bucket.to_string();
         let target_bucket = bucket.to_string();
         let entries = clipboard.entries.clone();
@@ -6217,21 +6517,26 @@ impl Browser {
             let mut errors: Vec<String> = Vec::new();
 
             for entry in &entries {
+                // Already here. Copying it onto itself is a no-op at best, and
+                // for a cut the delete that follows would remove the only copy.
+                if source_bucket == target_bucket && parent_prefix_of(&entry.key) == prefix {
+                    continue;
+                }
                 let name = entry_name_of(&entry.key);
                 if entry.is_folder {
                     let destination = format!("{prefix}{name}/");
-                    // A folder is N objects; moving across buckets is not
-                    // supported by `move_prefix`, so only the same-bucket case
-                    // can cut. Copying works either way.
-                    let outcome = if cut && source_bucket == target_bucket {
-                        client
-                            .move_prefix(&source_bucket, &entry.key, &destination, |_, _| {})
-                            .await
-                    } else {
-                        client
-                            .copy_prefix(&source_bucket, &entry.key, &destination, |_, _| {})
-                            .await
-                    };
+                    if client.is_taken(&target_bucket, &destination).await {
+                        errors.push(format!("{name}: {}", locale::text("error.name_taken")));
+                        continue;
+                    }
+                    let outcome = client
+                        .transfer_prefix(
+                            (&source_bucket, &entry.key),
+                            (&target_bucket, &destination),
+                            cut,
+                            |_, _| {},
+                        )
+                        .await;
                     match outcome {
                         Ok(report) => {
                             moved += report.moved;
@@ -6241,6 +6546,10 @@ impl Browser {
                     }
                 } else {
                     let destination = format!("{prefix}{name}");
+                    if client.is_taken(&target_bucket, &destination).await {
+                        errors.push(format!("{name}: {}", locale::text("error.name_taken")));
+                        continue;
+                    }
                     let outcome = client
                         .copy_object(&source_bucket, &entry.key, &target_bucket, &destination)
                         .await;
@@ -6263,7 +6572,7 @@ impl Browser {
             (moved, errors)
         });
 
-        self.op_task = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let (moved, errors) = pasting.await.unwrap_or((0, Vec::new()));
             _ = this.update(cx, |this, cx| {
                 if errors.is_empty() {
@@ -6286,12 +6595,18 @@ impl Browser {
                         ],
                     ));
                 }
-                if let (Some(bucket), prefix) = (this.bucket.clone(), this.prefix.clone()) {
-                    this.open(bucket, prefix, cx);
+                if cut {
+                    for prefix in &sources {
+                        if (&source, prefix) != (&reopen.0, &reopen.1) {
+                            this.refresh_location(&source, prefix, cx);
+                        }
+                    }
                 }
+                this.refresh_location(&reopen.0, &reopen.1, cx);
                 cx.notify();
             });
-        }));
+        })
+        .detach();
         cx.notify();
     }
 
@@ -6328,13 +6643,17 @@ impl Browser {
         self.status =
             locale::text_with("status.duplicating", &[("{name}", &entry_name_of(&key))]).into();
 
+        let reopen = (bucket.clone(), self.prefix.clone());
         let copying = Tokio::spawn(cx, async move {
+            if client.is_taken(&bucket_name, &destination).await {
+                anyhow::bail!(locale::text("error.name_taken"));
+            }
             client
                 .copy_object(&bucket_name, &source, &bucket_name, &destination)
                 .await
         });
 
-        self.op_task = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let outcome = copying.await;
             _ = this.update(cx, |this, cx| {
                 match outcome {
@@ -6349,12 +6668,11 @@ impl Browser {
                         &[("{error}", &error.to_string())],
                     )),
                 }
-                if let (Some(bucket), prefix) = (this.bucket.clone(), this.prefix.clone()) {
-                    this.open(bucket, prefix, cx);
-                }
+                this.refresh_location(&reopen.0, &reopen.1, cx);
                 cx.notify();
             });
-        }));
+        })
+        .detach();
         cx.notify();
     }
 
@@ -6393,7 +6711,12 @@ impl Browser {
         let source = key.clone();
         let destination = target.clone();
 
+        let reopen = (bucket.clone(), self.prefix.clone());
         let renaming = Tokio::spawn(cx, async move {
+            // Copying over it would destroy whatever has that name now.
+            if client.is_taken(&bucket_name, &destination).await {
+                anyhow::bail!(locale::text("error.name_taken"));
+            }
             if is_folder {
                 client
                     .move_prefix(&bucket_name, &source, &destination, |_, _| {})
@@ -6435,15 +6758,26 @@ impl Browser {
                         &[("{error}", &error.to_string())],
                     )),
                 }
-                this.selection.clear();
-                if let (Some(bucket), prefix) = (this.bucket.clone(), this.prefix.clone()) {
-                    this.open(bucket, prefix, cx);
-                }
+                this.refresh_location(&reopen.0, &reopen.1, cx);
                 cx.notify();
             });
         });
-        self.op_task = Some(task);
+        task.detach();
         cx.notify();
+    }
+
+    /// Takes a job out of the queue, and its half-finished upload off the server.
+    fn remove_transfer(&mut self, id: i64, cx: &mut Context<Self>) {
+        let abandoned = self.transfers.abandoned_upload(id);
+        self.transfers.remove_job(id);
+        if let (Some((bucket, key, upload_id)), Some(client)) = (abandoned, self.client.clone()) {
+            Tokio::spawn(cx, async move {
+                _ = client
+                    .abort_multipart_upload(&bucket, &key, &upload_id)
+                    .await;
+            })
+            .detach();
+        }
     }
 
     /// Repaints while transfers move, so progress bars animate. The loop stops
@@ -6622,9 +6956,26 @@ impl Browser {
         if self.confirm.is_some() {
             match keystroke.key.as_str() {
                 "escape" => return self.cancel_confirm(cx),
-                "enter" => return self.commit_confirm(cx),
+                // Not a key still held from what opened this: running "Empty
+                // bucket" from the palette would confirm itself.
+                "enter" if !event.is_held => return self.commit_confirm(cx),
                 _ => return,
             }
+        }
+
+        // Topmost first: the permission table opens from the share dialog.
+        if self.acl_popup_open || self.share.is_some() || self.sso.is_some() {
+            if keystroke.key == "escape" {
+                if self.acl_popup_open {
+                    self.acl_popup_open = false;
+                } else if self.share.is_some() {
+                    self.share = None;
+                } else {
+                    self.sso = None;
+                }
+                cx.notify();
+            }
+            return;
         }
 
         // The panel dialogs close on Escape like everything else that floats.
@@ -6962,8 +7313,15 @@ impl Browser {
             .h_full()
             // Windows needs no handler at all: told this is the caption, it
             // moves the window itself, and brings its snap gestures with it.
+            //
+            // It only gets to if nothing here claims the press first, which is
+            // what `occlude` is for. The root tracks focus, and gpui's focus
+            // handler calls `prevent_default` on every press over it; the
+            // Windows backend reads that as "handled" and never passes the
+            // press on, so the window could not be moved.
             .when(!cfg!(target_os = "macos"), |this| {
                 this.window_control_area(gpui::WindowControlArea::Drag)
+                    .occlude()
             })
             .on_double_click(cx.listener(|_this, _event, window, _cx| {
                 if cfg!(target_os = "macos") {
@@ -7028,7 +7386,7 @@ impl Browser {
         // One group per button, so hovering one does not light the other two.
         let group = SharedString::from(button.id());
         let hovered = if danger {
-            theme.text_on_accent
+            theme.text_on_danger()
         } else {
             theme.text
         };
@@ -7063,7 +7421,9 @@ impl Browser {
             )
             .when(
                 window_control_is_native(button, cfg!(target_os = "windows")),
-                |this| this.window_control_area(button.area()),
+                // Occluded for the same reason as the drag strip: otherwise the
+                // root's focus handler swallows the press before Windows sees it.
+                |this| this.window_control_area(button.area()).occlude(),
             )
             .when(
                 !window_control_is_native(button, cfg!(target_os = "windows")),
@@ -7327,34 +7687,45 @@ impl Browser {
                     )
                 })
             })
-            .children(
-                self.visible_buckets()
-                    .into_iter()
-                    .map(|bucket| {
-                        let selected = current_bucket.as_ref() == Some(&bucket);
-                        let target = bucket.clone();
-                        sidebar_item(
-                            SharedString::from(format!("bucket-{bucket}")),
-                            "bucket",
-                            bucket,
-                            selected,
-                            blocked,
-                            theme,
-                        )
-                        .when(blocked.is_none(), |row| {
-                            row.on_click(cx.listener(move |this, _event, _window, cx| {
-                                this.open(target.clone(), String::new(), cx);
-                            }))
-                        })
-                    })
-                    .collect::<Vec<_>>(),
+            // Scrolls on its own, so any number of buckets leaves Queue, Settings
+            // and About where they are.
+            .child(
+                div()
+                    .id("sidebar-buckets")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(
+                        self.visible_buckets()
+                            .into_iter()
+                            .map(|bucket| {
+                                let selected = current_bucket.as_ref() == Some(&bucket);
+                                let target = bucket.clone();
+                                sidebar_item(
+                                    SharedString::from(format!("bucket-{bucket}")),
+                                    "bucket",
+                                    bucket,
+                                    selected,
+                                    blocked,
+                                    theme,
+                                )
+                                .when(blocked.is_none(), |row| {
+                                    row.on_click(cx.listener(move |this, _event, _window, cx| {
+                                        this.open(target.clone(), String::new(), cx);
+                                    }))
+                                })
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    // Only while there is nothing yet: a reconnect that already has
+                    // names on screen should not replace them with placeholders.
+                    .when(self.connecting && self.buckets.is_empty(), |this| {
+                        this.child(skeleton_sidebar(theme))
+                    }),
             )
-            // Only while there is nothing yet: a reconnect that already has
-            // names on screen should not replace them with placeholders.
-            .when(self.connecting && self.buckets.is_empty(), |this| {
-                this.child(skeleton_sidebar(theme))
-            })
-            .child(div().flex_1())
             // Above Cài đặt, where a thing you open belongs. It used to be a
             // pill in the status bar, wedged between a row of keyboard hints
             // and the version number — a control living in the one strip of the
@@ -7486,8 +7857,7 @@ impl Browser {
         Some(
             div()
                 .id("failures-scrim")
-                .absolute()
-                .inset_0()
+                .scrim()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -7499,6 +7869,8 @@ impl Browser {
                 .child(
                     div()
                         .id("failures-dialog")
+                        .dialog_panel()
+                        .overflow_y_scroll()
                         .w(px(FAILURE_DIALOG_WIDTH))
                         .p_4()
                         .flex()
@@ -8469,7 +8841,6 @@ impl Browser {
         let preview_detail = div()
             .id("preview-detail")
             .w(px(PREVIEW_SIDE_WIDTH))
-            .h(px(PREVIEW_BODY_HEIGHT - 24.))
             .flex_shrink_0()
             .rounded_lg()
             .bg(preview_veil(theme))
@@ -8570,8 +8941,7 @@ impl Browser {
         Some(
             div()
                 .id("preview-scrim")
-                .absolute()
-                .inset_0()
+                .scrim()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -8581,6 +8951,7 @@ impl Browser {
                 .child(
                     div()
                         .id("preview")
+                        .dialog_panel()
                         .w(px(PREVIEW_WIDTH))
                         .h(px(PREVIEW_HEIGHT))
                         .flex()
@@ -8672,7 +9043,6 @@ impl Browser {
                                 .child(
                                     div()
                                         .id("preview-content")
-                                        .h(px(PREVIEW_BODY_HEIGHT - 24.))
                                         .flex_1()
                                         .min_w(px(0.))
                                         .rounded_lg()
@@ -8715,8 +9085,7 @@ impl Browser {
         Some(
             div()
                 .id("settings-scrim")
-                .absolute()
-                .inset_0()
+                .scrim()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -8729,9 +9098,9 @@ impl Browser {
                 .child(
                     div()
                         .id("settings")
-                        .w(px(PROFILE_DIALOG_WIDTH))
-                        .max_h(px(660.))
+                        .dialog_panel()
                         .overflow_y_scroll()
+                        .w(px(PROFILE_DIALOG_WIDTH))
                         .p_4()
                         .flex()
                         .flex_col()
@@ -9029,8 +9398,7 @@ impl Browser {
         Some(
             div()
                 .id("color-palette-picker-scrim")
-                .absolute()
-                .inset_0()
+                .scrim()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -9043,6 +9411,7 @@ impl Browser {
                 .child(
                     div()
                         .id("color-palette-picker")
+                        .dialog_panel()
                         .w(px(COLOR_PICKER_WIDTH))
                         .h(px(COLOR_PICKER_HEIGHT))
                         .p_3()
@@ -9364,8 +9733,7 @@ impl Browser {
         Some(
             div()
                 .id("about-scrim")
-                .absolute()
-                .inset_0()
+                .scrim()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -9377,6 +9745,8 @@ impl Browser {
                 .child(
                     div()
                         .id("about")
+                        .dialog_panel()
+                        .overflow_y_scroll()
                         // The settings panel's width, not the narrow one: this
                         // dialog is mostly file paths, and eliding a path in
                         // the dialog whose job is to hand it over defeats it.
@@ -9461,8 +9831,7 @@ impl Browser {
         Some(
             div()
                 .id("profiles-scrim")
-                .absolute()
-                .inset_0()
+                .scrim()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -9474,6 +9843,8 @@ impl Browser {
                 .child(
                     div()
                         .id("profiles-dialog")
+                        .dialog_panel()
+                        .overflow_y_scroll()
                         .w(px(DIALOG_WIDTH))
                         .p_4()
                         .flex()
@@ -9487,11 +9858,12 @@ impl Browser {
                         .child(div().text_color(theme.text).child("Profile"))
                         .child(
                             div()
+                                .id("profiles-list")
                                 .flex()
                                 .flex_col()
                                 .gap_1()
                                 .max_h(px(280.))
-                                .overflow_hidden()
+                                .overflow_y_scroll()
                                 .children(self.profiles.iter().enumerate().map(
                                     |(index, profile)| {
                                         let selected = self.active_profile == Some(index);
@@ -11074,6 +11446,7 @@ impl Browser {
 
         Some(
             div()
+                .blocks_mouse()
                 .absolute()
                 .bottom(px(HEADER_HEIGHT + 10.))
                 .right(px(14.))
@@ -11228,6 +11601,9 @@ impl Browser {
                 // what went wrong has to be reachable from where it is shown.
                 Some(failure) => div()
                     .id("failure-chip")
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .px_2()
                     .py_0p5()
                     .rounded_md()
@@ -11251,6 +11627,9 @@ impl Browser {
                     }))
                     .into_any_element(),
                 None => div()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .text_color(theme.text_muted)
                     .child(self.status.clone())
                     .into_any_element(),
@@ -11333,7 +11712,6 @@ impl Browser {
                 )
                 .child(status_divider(theme))
             })
-            .child(status_divider(theme))
             .child(
                 div()
                     .flex_shrink_0()
@@ -11724,9 +12102,13 @@ impl Browser {
                                         .items_center()
                                         .gap_2()
                                         .child(
-                                            div().flex_1().text_color(theme.text).child(
-                                                SharedString::from(format!("{name} = {value}")),
-                                            ),
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .text_color(theme.text)
+                                                .child(SharedString::from(format!(
+                                                    "{name} = {value}"
+                                                ))),
                                         )
                                         .child(
                                             icon_button_dyn(
@@ -11897,6 +12279,7 @@ impl Browser {
         Some(
             div()
                 .id("inspector-panel")
+                .blocks_mouse()
                 .absolute()
                 .top_0()
                 .right_0()
@@ -12081,8 +12464,7 @@ impl Browser {
         Some(
             div()
                 .id("share-scrim")
-                .absolute()
-                .inset_0()
+                .scrim()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -12094,6 +12476,8 @@ impl Browser {
                 .child(
                     div()
                         .id("share-dialog")
+                        .dialog_panel()
+                        .overflow_y_scroll()
                         .w(px(DIALOG_WIDTH))
                         .p_4()
                         .flex()
@@ -12255,8 +12639,7 @@ impl Browser {
         Some(
             div()
                 .id("acl-popup-scrim")
-                .absolute()
-                .inset_0()
+                .scrim()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -12269,8 +12652,9 @@ impl Browser {
                 .child(
                     div()
                         .id("acl-popup")
+                        .dialog_panel()
+                        .overflow_y_scroll()
                         .w(px(560.))
-                        .max_h(px(560.))
                         .p_3()
                         .flex()
                         .flex_col()
@@ -12382,7 +12766,7 @@ impl Browser {
         maximized: bool,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
-        if !self.profiles.is_empty() {
+        if self.has_session() {
             return None;
         }
         let theme = self.theme;
@@ -12551,8 +12935,7 @@ impl Browser {
         Some(
             div()
                 .id("form-scrim")
-                .absolute()
-                .inset_0()
+                .scrim()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -12564,6 +12947,8 @@ impl Browser {
                 .child(
                     div()
                         .id("form")
+                        .dialog_panel()
+                        .overflow_y_scroll()
                         .w(px(if is_profile {
                             PROFILE_DIALOG_WIDTH
                         } else {
@@ -12672,7 +13057,14 @@ impl Browser {
                                             Probe::Warning(message) => (theme.text_muted, message),
                                             Probe::Failed(message) => (theme.danger, message),
                                         };
-                                        this.child(div().text_xs().text_color(colour).child(text))
+                                        this.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .text_xs()
+                                                .text_color(colour)
+                                                .child(text),
+                                        )
                                     }),
                             )
                         })
@@ -12720,8 +13112,7 @@ impl Browser {
         Some(
             div()
                 .id("sso-scrim")
-                .absolute()
-                .inset_0()
+                .scrim()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -12729,8 +13120,9 @@ impl Browser {
                 .child(
                     div()
                         .id("sso-dialog")
+                        .dialog_panel()
+                        .overflow_y_scroll()
                         .w(px(DIALOG_WIDTH))
-                        .max_h(px(420.))
                         .p_4()
                         .flex()
                         .flex_col()
@@ -12777,7 +13169,7 @@ impl Browser {
                                     .flex_col()
                                     .gap_1()
                                     .max_h(px(260.))
-                                    .overflow_hidden()
+                                    .overflow_y_scroll()
                                     .children(flow.roles.iter().map(|role| {
                                         let chosen = role.clone();
                                         div()
@@ -12837,8 +13229,7 @@ impl Browser {
         Some(
             div()
                 .id("palette-scrim")
-                .absolute()
-                .inset_0()
+                .scrim()
                 .flex()
                 .justify_center()
                 .bg(gpui::hsla(0., 0., 0., 0.35))
@@ -12849,9 +13240,12 @@ impl Browser {
                 .child(
                     div()
                         .id("palette")
-                        .mt(px(90.))
+                        .dialog_panel()
+                        .mt(px(90. - TOOLBAR_HEIGHT))
                         .w(px(PALETTE_WIDTH))
                         .h(px(PALETTE_HEIGHT))
+                        // Less than the other dialogs, for the gap above it.
+                        .max_h(relative(0.84))
                         .flex()
                         .flex_col()
                         .rounded_xl()
@@ -13021,8 +13415,7 @@ impl Browser {
             // a stray click lands here instead of on the thing behind it.
             div()
                 .id("confirm-scrim")
-                .absolute()
-                .inset_0()
+                .scrim()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -13031,6 +13424,8 @@ impl Browser {
                 .child(
                     div()
                         .id("confirm-dialog")
+                        .dialog_panel()
+                        .overflow_y_scroll()
                         .w(px(DIALOG_WIDTH))
                         .p_4()
                         .flex()
@@ -13067,7 +13462,12 @@ impl Browser {
                                 .child(
                                     danger_button(
                                         "confirm-ok",
-                                        locale::text("row.delete").into(),
+                                        locale::text(if confirm.publish_folder.is_some() {
+                                            "acl.publish"
+                                        } else {
+                                            "row.delete"
+                                        })
+                                        .into(),
                                         theme,
                                     )
                                     .on_click(cx.listener(
@@ -13317,6 +13717,10 @@ impl Browser {
                                     cx.stop_propagation();
                                     if let Some(client) = this.client.clone() {
                                         for id in &resume_ids {
+                                            // The engine spawns onto Tokio, and a click
+                                            // handler runs outside it: without this the
+                                            // spawn panics.
+                                            let _tokio = Tokio::handle(cx).enter();
                                             this.transfers.resume(*id, client.clone());
                                         }
                                         this.start_ticking(cx);
@@ -13336,7 +13740,7 @@ impl Browser {
                             move |this, _event, _window, cx| {
                                 cx.stop_propagation();
                                 for id in &remove_ids {
-                                    this.transfers.remove_job(*id);
+                                    this.remove_transfer(*id, cx);
                                 }
                                 this.prune_expanded_folders();
                                 cx.notify();
@@ -13477,7 +13881,11 @@ impl Browser {
                         )
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             if let Some(client) = this.client.clone() {
-                                this.transfers.resume(id, client);
+                                {
+                                    // See the folder's button above.
+                                    let _tokio = Tokio::handle(cx).enter();
+                                    this.transfers.resume(id, client);
+                                }
                                 this.start_ticking(cx);
                             }
                             cx.notify();
@@ -13488,7 +13896,7 @@ impl Browser {
                     .child(
                         icon_button_dyn(SharedString::from(format!("remove-{id}")), "close", theme)
                             .on_click(cx.listener(move |this, _event, _window, cx| {
-                                this.transfers.remove_job(id);
+                                this.remove_transfer(id, cx);
                                 cx.notify();
                             })),
                     ),
@@ -13500,6 +13908,12 @@ impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.perf.note_render();
         let theme = self.theme;
+
+        // A dialog's field takes the focus with it when it closes, and with
+        // nothing focused no key press reaches the shortcuts below.
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus);
+        }
 
         // The theme's own mode, not the setting's: a palette that cannot do
         // the mode asked for overrides it, and the widgets must follow the
@@ -13579,10 +13993,10 @@ impl Render for Browser {
                 cx.listener(|this, _: &ActionCopyKey, _window, cx| this.copy_location(false, cx)),
             )
             .on_action(cx.listener(|this, _: &ActionAclPrivate, _window, cx| {
-                this.set_acl_recursive("private", cx)
+                this.set_folder_acl("private", cx)
             }))
             .on_action(cx.listener(|this, _: &ActionAclPublic, _window, cx| {
-                this.set_acl_recursive("public-read", cx)
+                this.set_folder_acl("public-read", cx)
             }))
             .size_full()
             .flex()
@@ -13595,7 +14009,7 @@ impl Render for Browser {
             .when_some(self.render_onboarding(maximized, cx), |this, onboarding| {
                 this.child(onboarding)
             })
-            .when(!self.profiles.is_empty(), |this| {
+            .when(self.has_session(), |this| {
                 this.child(self.render_title_bar(maximized, cx))
                     .child(self.render_tabs(cx))
                     .child(
@@ -13644,15 +14058,15 @@ impl Render for Browser {
                                                 this.start_uploads(paths.paths().to_vec(), cx);
                                             },
                                         ))
-                                        .when_some(self.render_empty_state(cx), |this, empty| {
-                                            this.child(empty)
-                                        })
                                         // `connecting` too: the pane is waiting on the same
                                         // request the sidebar is, and leaving it blank until
                                         // a bucket exists reads as a broken window rather
                                         // than as a wait.
                                         .children(self.render_search_bar(cx))
                                         .child(self.render_toolbar(cx))
+                                        .when_some(self.render_empty_state(cx), |this, empty| {
+                                            this.child(empty)
+                                        })
                                         .when(self.bucket.is_some() || self.connecting, |this| {
                                             this.child(self.render_columns(cx))
                                                 .child(self.render_listing(cx))
@@ -13683,19 +14097,22 @@ impl Render for Browser {
             // same way it blocks everything else behind it; over the base
             // content, so it wins the hit test on the exact edge pixels the
             // title bar and panels already claim by filling the window.
-            .when(!cfg!(target_os = "macos"), |this| {
+            // Not while maximised: there is no edge to drag, and the top one
+            // would take the first pixels of the window buttons.
+            .when(!cfg!(target_os = "macos") && !maximized, |this| {
                 this.children(resize_handles())
             })
             .child(self.render_status(cx))
-            .children(self.render_share(cx))
             .children(self.render_sso(cx))
-            .children(self.render_form(cx))
             .children(self.render_profiles_dialog(cx))
             .children(self.render_failures(cx))
             .children(self.render_preview(cx))
             .children(self.render_settings(cx))
             .children(self.render_color_palette_picker(cx))
             .children(self.render_about(cx))
+            // Both can be opened from inside the preview.
+            .children(self.render_share(cx))
+            .children(self.render_form(cx))
             .children(self.render_acl_popup(cx))
             .children(self.render_path_suggestions(cx))
             // Over the preview and the dialogs, because it is started from
@@ -13967,7 +14384,7 @@ fn acl_status_chip(public: bool, theme: Theme) -> impl IntoElement {
         .rounded_md()
         .bg(if public { theme.danger } else { theme.hover })
         .text_color(if public {
-            theme.text_on_accent
+            theme.text_on_danger()
         } else {
             theme.text
         })
@@ -14285,6 +14702,12 @@ fn resize_handles() -> Vec<AnyElement> {
         if let Some(height) = height {
             el = el.h(px(height));
         }
+        // Windows resizes from its own hit test, and the top edge is the only one
+        // inside our client area. Uncovered, the press is claimed by the title
+        // bar or the root's focus handler before Windows can act on it.
+        if edge == ResizeEdge::Top {
+            el = el.occlude();
+        }
         el.cursor(cursor)
             .on_mouse_down(MouseButton::Left, move |_event, window, _cx| {
                 window.start_window_resize(edge);
@@ -14551,7 +14974,7 @@ fn danger_button(id: &'static str, label: SharedString, theme: Theme) -> gpui::S
         .text_xs()
         .cursor_pointer()
         .bg(theme.danger)
-        .text_color(theme.text_on_accent)
+        .text_color(theme.text_on_danger())
         .child(label)
 }
 
@@ -15407,9 +15830,22 @@ fn palette_row(
                     .bg(theme.hover)
                     .text_xs()
                     .text_color(theme.text_muted)
-                    .child(shortcut),
+                    .child(shortcut_label(shortcut, cfg!(target_os = "macos"))),
             )
         })
+}
+
+/// A shortcut as this platform writes it. The table holds the Mac spelling.
+fn shortcut_label(shortcut: &'static str, on_mac: bool) -> SharedString {
+    if on_mac {
+        return shortcut.into();
+    }
+    shortcut
+        .replace('⌘', "Ctrl+")
+        .replace('⇧', "Shift+")
+        .replace('⏎', "Enter")
+        .replace('⌫', "Backspace")
+        .into()
 }
 
 fn bandwidth_label(limit: u64) -> String {
@@ -16961,6 +17397,43 @@ fn check_box(checked: bool, theme: Theme) -> impl IntoElement {
         })
 }
 
+/// What a floating surface needs so that using it does not also use whatever is
+/// underneath. Painting on top is not enough: gpui delivers a press to every
+/// hitbox under the pointer unless one of them occludes the rest.
+trait Floating: InteractiveElement + Styled + Sized {
+    fn blocks_mouse(self) -> Self {
+        // The right button separately: the component library's context menu
+        // tests its own bounds and never asks whether it is covered.
+        self.occlude()
+            .on_mouse_down(MouseButton::Right, |_event, _window, cx| {
+                cx.stop_propagation()
+            })
+    }
+
+    /// The dimmed layer behind a dialog.
+    ///
+    /// Starts below the title bar. Covering it would also cover the strip the
+    /// window is moved by and its three buttons, and a dialog is no reason for
+    /// the window to be stuck.
+    fn scrim(self) -> Self {
+        self.absolute()
+            .top(px(TOOLBAR_HEIGHT))
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .blocks_mouse()
+    }
+
+    /// The dialog itself. Blocks the scrim too, so a drag that starts on a text
+    /// field and ends outside is not a click that dismisses the dialog. Capped,
+    /// because the window can be shorter than the dialog.
+    fn dialog_panel(self) -> Self {
+        self.blocks_mouse().max_h(relative(0.96))
+    }
+}
+
+impl<T: InteractiveElement + Styled> Floating for T {}
+
 /// One of the three buttons the app draws in place of a system title bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WindowButton {
@@ -17855,6 +18328,11 @@ mod tests {
             listing_task: None,
             paging_task: None,
             op_task: None,
+            inspect_task: None,
+            share_task: None,
+            buckets_task: None,
+            session: 0,
+            described_bucket: None,
             open_task: None,
             update: None,
             update_task: None,
@@ -19233,6 +19711,13 @@ mod tests {
                 "{path} không có trong bộ icon"
             );
         }
+    }
+
+    #[test]
+    fn shortcuts_are_spelled_for_the_platform() {
+        assert_eq!(shortcut_label("⌘⇧N", false).as_ref(), "Ctrl+Shift+N");
+        assert_eq!(shortcut_label("⌘⌫", false).as_ref(), "Ctrl+Backspace");
+        assert_eq!(shortcut_label("⌘⏎", true).as_ref(), "⌘⏎");
     }
 
     #[test]

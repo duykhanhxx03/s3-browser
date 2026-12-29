@@ -282,7 +282,7 @@ pub fn primary_modifier() -> &'static str {
     if cfg!(target_os = "macos") {
         "⌘"
     } else {
-        "Ctrl"
+        "Ctrl+"
     }
 }
 

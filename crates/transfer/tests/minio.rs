@@ -424,3 +424,136 @@ async fn download_verifies_the_server_checksum() {
         .await
         .unwrap();
 }
+
+async fn finish(engine: &TransferEngine, id: i64) -> transfer::Job {
+    wait_for(
+        engine,
+        id,
+        |state| matches!(state, JobState::Done | JobState::Failed),
+        Duration::from_secs(60),
+    )
+    .await;
+    engine
+        .snapshot()
+        .into_iter()
+        .find(|job| job.id == id)
+        .unwrap()
+}
+
+/// Stops a throttled three-part job with some parts done and some not.
+async fn pause_midway(engine: &TransferEngine, client: &S3Client, id: i64) {
+    // How long the first part takes to get going depends on the machine, so a
+    // pause that lands before it is resumed and tried again later.
+    for delay in [500, 1000, 1500] {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        engine.pause(id);
+        // The worker still finishes, and records, what it had already sent.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let job = engine.snapshot().remove(0);
+        assert_eq!(job.state, JobState::Paused, "finished before the pause");
+        if job.transferred > 0 {
+            assert!(job.transferred < job.size, "nothing left to resume");
+            return;
+        }
+        engine.resume(id, client.clone());
+    }
+    panic!("no part was ever sent");
+}
+
+#[tokio::test]
+async fn downloads_an_empty_object_and_never_over_an_existing_file() {
+    let Some(client) = client_or_skip().await else {
+        return;
+    };
+    let key = "empty/.gitkeep";
+    client.put_object(BUCKET, key, Vec::new()).await.unwrap();
+    let landing = tempfile::tempdir().unwrap();
+    let existing = landing.path().join(".gitkeep");
+    std::fs::write(&existing, b"mine").unwrap();
+
+    let engine = TransferEngine::in_memory().unwrap();
+    let id = engine
+        .enqueue_download(client.clone(), BUCKET, key, landing.path())
+        .await
+        .unwrap();
+    let job = finish(&engine, id).await;
+
+    assert_eq!(job.state, JobState::Done, "error: {:?}", job.error);
+    assert_eq!(std::fs::read(&existing).unwrap(), b"mine");
+    assert_ne!(job.local, existing);
+    assert_eq!(std::fs::read(&job.local).unwrap(), b"");
+    client.delete_object(BUCKET, key).await.unwrap();
+}
+
+/// The journal and the partial file can disagree: the file is deleted by hand,
+/// or was already renamed into place. The ranges it lists are then nowhere.
+#[tokio::test]
+async fn a_resumed_download_does_not_trust_a_missing_partial_file() {
+    let Some(client) = client_or_skip().await else {
+        return;
+    };
+    let key = "resume/partial-gone.bin";
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.bin");
+    let content = write_file(&source, MULTIPART_THRESHOLD as usize * 3);
+    client
+        .put_object(BUCKET, key, content.clone())
+        .await
+        .unwrap();
+
+    let landing = tempfile::tempdir().unwrap();
+    let engine = TransferEngine::in_memory().unwrap();
+    // Slow enough to be stopped with some parts done and some not.
+    engine.set_bandwidth_limit(16_000_000);
+    let id = engine
+        .enqueue_download(client.clone(), BUCKET, key, landing.path())
+        .await
+        .unwrap();
+    pause_midway(&engine, &client, id).await;
+    std::fs::remove_file(landing.path().join("partial-gone.bin.s3part")).unwrap();
+
+    engine.set_bandwidth_limit(0);
+    engine.resume(id, client.clone());
+    let job = finish(&engine, id).await;
+    assert_eq!(job.state, JobState::Done, "error: {:?}", job.error);
+    assert!(
+        std::fs::read(&job.local).unwrap() == content,
+        "the file came back with holes in it"
+    );
+    client.delete_object(BUCKET, key).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_upload_resumed_after_its_file_changed_starts_over() {
+    let Some(client) = client_or_skip().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("edited.bin");
+    write_file(&file, MULTIPART_THRESHOLD as usize * 3);
+
+    let engine = TransferEngine::in_memory().unwrap();
+    engine.set_bandwidth_limit(16_000_000);
+    let id = engine
+        .enqueue_uploads(client.clone(), BUCKET, "edited/", &[file.clone()])
+        .await
+        .unwrap()[0];
+    pause_midway(&engine, &client, id).await;
+
+    let edited = vec![7u8; MULTIPART_THRESHOLD as usize * 3 + 1234];
+    std::fs::write(&file, &edited).unwrap();
+    engine.set_bandwidth_limit(0);
+    engine.resume(id, client.clone());
+    let job = finish(&engine, id).await;
+    assert_eq!(job.state, JobState::Done, "error: {:?}", job.error);
+
+    let stored = client
+        .get_range(BUCKET, "edited/edited.bin", 0..edited.len() as u64, None)
+        .await
+        .unwrap();
+    assert!(stored == edited, "two versions of the file were joined");
+    client
+        .delete_object(BUCKET, "edited/edited.bin")
+        .await
+        .unwrap();
+}

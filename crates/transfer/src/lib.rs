@@ -223,6 +223,8 @@ struct Inner {
     part_concurrency: usize,
     throttle: Throttle,
     rate: Mutex<Rate>,
+    /// Held while a download picks its file name and claims it.
+    naming: Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -256,7 +258,9 @@ impl TransferEngine {
         let restored = journal.load_all()?;
         let mut jobs = HashMap::new();
         for mut job in restored {
-            if job.state == JobState::Running {
+            // Queued as well: no worker survives a restart, so it would wait for
+            // a turn that never comes.
+            if job.state.is_active() {
                 job.state = JobState::Paused;
                 journal.set_state(job.id, JobState::Paused)?;
             }
@@ -272,6 +276,7 @@ impl TransferEngine {
                 part_concurrency: DEFAULT_PART_CONCURRENCY,
                 throttle: Throttle::unlimited(),
                 rate: Mutex::new(Rate::default()),
+                naming: Mutex::new(()),
             }),
         })
     }
@@ -391,21 +396,52 @@ impl TransferEngine {
         let local = safe_join(destination_dir, relative)
             .with_context(|| format!("invalid local path for {key}"))?;
 
-        let id = self.insert(Job {
-            id: 0,
-            direction: Direction::Download,
-            local,
-            bucket: bucket.to_string(),
-            key: key.to_string(),
-            size: head.size.max(0) as u64,
-            transferred: 0,
-            state: JobState::Queued,
-            error: None,
-            created_at: now_epoch(),
-        })?;
+        let id = {
+            let _naming = self.inner.naming.lock().unwrap();
+            let local = free_path(&local, |path| path.exists() || self.is_claimed(path));
+            self.insert(Job {
+                id: 0,
+                direction: Direction::Download,
+                local,
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                size: head.size.max(0) as u64,
+                transferred: 0,
+                state: JobState::Queued,
+                error: None,
+                created_at: now_epoch(),
+            })?
+        };
         self.inner.journal.set_etag(id, head.etag.as_deref())?;
         self.start(id, client);
         Ok(id)
+    }
+
+    /// Whether an unfinished download is going to write to `path`. Compared
+    /// without case, as the Windows and macOS file systems do.
+    fn is_claimed(&self, path: &Path) -> bool {
+        let wanted = path.to_string_lossy().to_lowercase();
+        self.inner.jobs.lock().unwrap().values().any(|job| {
+            job.direction == Direction::Download
+                && !job.state.is_finished()
+                && job.local.to_string_lossy().to_lowercase() == wanted
+        })
+    }
+
+    /// The multipart upload an idle, unfinished job has open on the server, as
+    /// (bucket, key, upload id). Removing the job without aborting this leaves
+    /// parts that are billed for and listed nowhere.
+    ///
+    /// `None` while the job is active: its own worker aborts when cancelled.
+    pub fn abandoned_upload(&self, id: i64) -> Option<(String, String, String)> {
+        let job = self.job(id)?;
+        if job.direction != Direction::Upload
+            || !matches!(job.state, JobState::Paused | JobState::Failed)
+        {
+            return None;
+        }
+        let upload_id = self.inner.journal.upload_id(id).ok().flatten()?;
+        Some((job.bucket, job.key, upload_id))
     }
 
     fn insert(&self, mut job: Job) -> Result<i64> {
@@ -546,6 +582,13 @@ impl TransferEngine {
         _ = self.inner.journal.set_progress(id, transferred);
     }
 
+    fn set_size(&self, id: i64, size: u64) {
+        if let Some(job) = self.inner.jobs.lock().unwrap().get_mut(&id) {
+            job.size = size;
+        }
+        _ = self.inner.journal.set_size(id, size);
+    }
+
     fn set_progress(&self, id: i64, transferred: u64) {
         if let Some(job) = self.inner.jobs.lock().unwrap().get_mut(&id) {
             job.transferred = transferred;
@@ -597,11 +640,60 @@ pub fn safe_join(base: &Path, relative: &str) -> Option<PathBuf> {
         if part == ".." || part.contains('\\') {
             return None;
         }
-        path.push(part);
+        path.push(if cfg!(windows) {
+            windows_file_name(part)
+        } else {
+            part.to_string()
+        });
         added = true;
     }
 
     added.then_some(path)
+}
+
+/// `name` as a file name Windows accepts, and only ever a file name.
+///
+/// Keys may hold characters Windows forbids, and some of those are not merely
+/// refused: `C:` replaces the whole path it is joined to, `a:b` writes a hidden
+/// stream of `a`, and `NUL` is a device.
+pub fn windows_file_name(name: &str) -> String {
+    let mut safe: String = name
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    // Trailing dots and spaces are dropped by Windows, making another name.
+    safe.truncate(safe.trim_end_matches(['.', ' ']).len());
+
+    let stem = safe.split('.').next().unwrap_or("").trim_end();
+    let upper = stem.to_ascii_uppercase();
+    let numbered = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+        .is_some_and(|rest| rest.len() == 1 && rest.chars().all(|c| c.is_ascii_digit()));
+    if safe.is_empty() || numbered || matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        safe.insert(0, '_');
+    }
+    safe
+}
+
+/// `path`, or the first of `name (1).ext`, `name (2).ext`… that is not taken.
+fn free_path(path: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
+    if !taken(path) {
+        return path.to_path_buf();
+    }
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = path
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    (1u32..)
+        .map(|n| path.with_file_name(format!("{stem} ({n}){extension}")))
+        .find(|candidate| !taken(candidate))
+        .expect("some number is free")
 }
 
 /// Part size that keeps the object under the 10,000-part ceiling while staying
@@ -692,6 +784,29 @@ mod tests {
         stats.bytes_per_second = 1_000_000;
         stats.bytes_remaining = 0;
         assert_eq!(stats.seconds_remaining(), None);
+    }
+
+    #[test]
+    fn windows_file_names_stay_inside_their_directory() {
+        assert_eq!(windows_file_name("C:"), "C_");
+        assert_eq!(windows_file_name("..\\..\\x.bat"), ".._.._x.bat");
+        assert_eq!(
+            windows_file_name("2026-01-02T03:04.log"),
+            "2026-01-02T03_04.log"
+        );
+        assert_eq!(windows_file_name("nul.txt"), "_nul.txt");
+        assert_eq!(windows_file_name("COM1"), "_COM1");
+        assert_eq!(windows_file_name("common.txt"), "common.txt");
+        assert_eq!(windows_file_name("name. "), "name");
+        assert_eq!(windows_file_name(".."), "_");
+    }
+
+    #[test]
+    fn a_taken_name_gets_a_number_before_its_extension() {
+        let taken = [PathBuf::from("/d/a.txt"), PathBuf::from("/d/a (1).txt")];
+        let pick = |name: &str| free_path(Path::new(name), |p| taken.iter().any(|t| t == p));
+        assert_eq!(pick("/d/b.txt"), Path::new("/d/b.txt"));
+        assert_eq!(pick("/d/a.txt"), Path::new("/d/a (2).txt"));
     }
 
     #[test]

@@ -39,7 +39,9 @@ pub(crate) async fn run(engine: TransferEngine, id: i64, client: S3Client, contr
 
     match result {
         Ok(Outcome::Done) => {
-            engine.set_progress(id, job.size);
+            // Asked again: an upload whose file changed was resized on the way.
+            let size = engine.job(id).map_or(job.size, |job| job.size);
+            engine.set_progress(id, size);
             engine.set_state(id, JobState::Done);
         }
         Ok(Outcome::Paused) => engine.set_state(id, JobState::Paused),
@@ -62,6 +64,28 @@ async fn upload(
     client: &S3Client,
     control: &AtomicU8,
 ) -> Result<Outcome> {
+    // Parts already on the server came from the file as it was then. If it has
+    // been edited since, continuing would join two versions into one object.
+    let (size, stamp) = file_stamp(&job.local).await?;
+    let mut job = job.clone();
+    let started_from = engine.journal().etag(job.id)?;
+    if started_from.as_ref().is_some_and(|old| *old != stamp) {
+        if let Some(stale) = engine.journal().upload_id(job.id)? {
+            client
+                .abort_multipart_upload(&job.bucket, &job.key, &stale)
+                .await
+                .ok();
+        }
+        engine.journal().clear_upload(job.id)?;
+        engine.set_size(job.id, size);
+        job.size = size;
+    } else if started_from.is_none() && engine.journal().upload_id(job.id)?.is_none() {
+        engine.set_size(job.id, size);
+        job.size = size;
+    }
+    engine.journal().set_etag(job.id, Some(&stamp))?;
+    let job = &job;
+
     if job.size < MULTIPART_THRESHOLD {
         let body = tokio::fs::read(&job.local)
             .await
@@ -152,7 +176,11 @@ async fn upload(
     while let Some(joined) = in_flight.join_next().await {
         match joined {
             Ok(Ok(part)) => {
-                engine.journal().record_part(job.id, &part)?;
+                // Not `?`: removing a job deletes its row first, and leaving here
+                // would skip the clean-up below.
+                if let Err(error) = engine.journal().record_part(job.id, &part) {
+                    failure = Some(error);
+                }
                 engine.add_progress(job.id, part.size);
                 done.insert(part.part_number, part);
             }
@@ -161,8 +189,14 @@ async fn upload(
         }
     }
 
-    if let Some(error) = failure {
-        return Err(error);
+    // It may have been cancelled after the last part was handed out.
+    if control_of(control) == Control::Cancel {
+        stopped_early = Some(Control::Cancel);
+    }
+    if stopped_early != Some(Control::Cancel) {
+        if let Some(error) = failure {
+            return Err(error);
+        }
     }
 
     match stopped_early {
@@ -188,6 +222,13 @@ async fn upload(
         );
     }
 
+    if file_stamp(&job.local).await?.1 != stamp {
+        anyhow::bail!(
+            "{} changed while it was being uploaded",
+            job.local.display()
+        );
+    }
+
     client
         .complete_multipart_upload(
             &job.bucket,
@@ -197,6 +238,19 @@ async fn upload(
         )
         .await?;
     Ok(Outcome::Done)
+}
+
+/// A file's size, and a string that changes when its contents are rewritten.
+async fn file_stamp(path: &Path) -> Result<(u64, String)> {
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .with_context(|| format!("reading {}", path.display()))?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |at| at.as_nanos());
+    Ok((metadata.len(), format!("{}:{modified}", metadata.len())))
 }
 
 /// Reads `length` bytes at `offset`. Each part opens the file itself, which
@@ -234,9 +288,14 @@ async fn download(
     let temp = temp_path(&job.local);
 
     if job.size < MULTIPART_THRESHOLD {
-        let bytes = client
-            .get_range(&job.bucket, &job.key, 0..job.size.max(1), etag.as_deref())
-            .await?;
+        // An empty object has no first byte, and asking for it is a 416.
+        let bytes = if job.size == 0 {
+            Vec::new()
+        } else {
+            client
+                .get_range(&job.bucket, &job.key, 0..job.size, etag.as_deref())
+                .await?
+        };
         tokio::fs::write(&temp, &bytes)
             .await
             .with_context(|| format!("writing {}", temp.display()))?;
@@ -249,6 +308,14 @@ async fn download(
 
     let part_size = part_size_for(job.size);
     let part_count = job.size.div_ceil(part_size) as i32;
+
+    // The journal says which ranges are in the partial file, so it is only worth
+    // anything while that file is there. Trusting it over a missing one leaves
+    // the ranges it lists as zeros.
+    let partial = tokio::fs::metadata(&temp).await.map(|file| file.len()).ok();
+    if partial != Some(job.size) {
+        engine.journal().clear_parts(job.id)?;
+    }
 
     // Pre-size the file so chunks can be written at their final offsets in any
     // order; a resumed download reuses the same partial file.
@@ -320,7 +387,11 @@ async fn download(
     while let Some(joined) = in_flight.join_next().await {
         match joined {
             Ok(Ok(part)) => {
-                engine.journal().record_part(job.id, &part)?;
+                // Not `?`: removing a job deletes its row first, and leaving here
+                // would skip the clean-up below.
+                if let Err(error) = engine.journal().record_part(job.id, &part) {
+                    failure = Some(error);
+                }
                 engine.add_progress(job.id, part.size);
                 done.insert(part.part_number, part);
             }
@@ -329,8 +400,14 @@ async fn download(
         }
     }
 
-    if let Some(error) = failure {
-        return Err(error);
+    // It may have been cancelled after the last part was handed out.
+    if control_of(control) == Control::Cancel {
+        stopped_early = Some(Control::Cancel);
+    }
+    if stopped_early != Some(Control::Cancel) {
+        if let Some(error) = failure {
+            return Err(error);
+        }
     }
 
     match stopped_early {
@@ -355,8 +432,9 @@ async fn download(
     tokio::fs::rename(&temp, &job.local)
         .await
         .with_context(|| format!("renaming into {}", job.local.display()))?;
-    verify_download(client, job).await?;
+    // Before verifying, which can fail: the partial file is gone either way.
     engine.journal().clear_parts(job.id)?;
+    verify_download(client, job).await?;
     Ok(Outcome::Done)
 }
 

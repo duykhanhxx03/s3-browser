@@ -64,6 +64,17 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// Text on a `danger` fill. Not `text_on_accent`, which is chosen against
+    /// the accent; one of black and white always clears 4.5:1.
+    pub fn text_on_danger(&self) -> Hsla {
+        let (white, black) = (rgb(0xffffff).into(), rgb(0x000000).into());
+        if color::contrast(white, self.danger) >= color::contrast(black, self.danger) {
+            white
+        } else {
+            black
+        }
+    }
+
     pub fn new(mode: Mode, chrome: Chrome) -> Self {
         match mode {
             Mode::Dark => Self {
@@ -546,6 +557,10 @@ mod tests {
                         color::contrast(theme.text_on_accent, theme.accent) >= color::CONTRAST_TEXT,
                         "{palette:?}: text on the accent is {:.2}:1",
                         color::contrast(theme.text_on_accent, theme.accent)
+                    );
+                    assert!(
+                        color::contrast(theme.text_on_danger(), theme.danger)
+                            >= color::CONTRAST_TEXT
                     );
                     assert!(
                         color::contrast(theme.danger, ground) >= color::CONTRAST_UI,
