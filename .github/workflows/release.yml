@@ -43,6 +43,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+      # From the revision this workflow came from: an older tag may name images
+      # that no longer exist.
+      - name: Current fixture script
+        run: |
+          git fetch --depth 1 origin "$GITHUB_SHA"
+          git checkout FETCH_HEAD -- scripts/minio-dev.sh
       - name: Start MinIO
         run: bash scripts/minio-dev.sh start --large
       # The S3 suites skip themselves when no server answers, which would look

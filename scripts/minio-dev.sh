@@ -5,6 +5,11 @@ set -euo pipefail
 
 CONTAINER=s3browser-minio
 NETWORK=s3b
+# MinIO took its own images and downloads offline. These are the last builds
+# Bitnami made of the same server and client, pinned because that repository is
+# frozen and carries no `latest` worth following.
+SERVER_IMAGE=bitnamilegacy/minio:2025.7.23-debian-12-r5@sha256:6dabb4a2088c9a79908de3bc05f4586c23ad2182c8908e7e3acbf61c1467fb20
+CLIENT_IMAGE=bitnamilegacy/minio-client:2025.7.21-debian-12-r3@sha256:73bd39f7899a0cef12b8dd5df13aa93a3ed1aaa44236542442e9ac76819ac158
 
 start() {
   docker network create "$NETWORK" >/dev/null 2>&1 || true
@@ -18,7 +23,7 @@ start() {
   docker run -d --name "$CONTAINER" --network "$NETWORK" \
     -p 9000:9000 -p 9001:9001 \
     -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
-    minio/minio server /data --console-address ":9001" >/dev/null
+    --entrypoint minio "$SERVER_IMAGE" server /tmp/data --console-address ":9001" >/dev/null
 
   for _ in $(seq 1 30); do
     if curl -sf http://127.0.0.1:9000/minio/health/live >/dev/null; then break; fi
@@ -30,7 +35,8 @@ start() {
 }
 
 seed() {
-  docker run --rm --network "$NETWORK" --entrypoint sh minio/mc -c '
+  docker run --rm --network "$NETWORK" -e MC_CONFIG_DIR=/tmp/mc \
+    --entrypoint sh "$CLIENT_IMAGE" -c '
     mc alias set local http://s3browser-minio:9000 minioadmin minioadmin >/dev/null
     mc mb -p local/demo-bucket local/photos-2026 >/dev/null
     for d in reports invoices logs; do
@@ -49,7 +55,8 @@ seed() {
 
   if [ "${LARGE:-0}" = "1" ]; then
     # 1200 keys, so listings cross the 1000-key page boundary and exercise paging.
-    docker run --rm --network "$NETWORK" --entrypoint sh minio/mc -c '
+    docker run --rm --network "$NETWORK" -e MC_CONFIG_DIR=/tmp/mc \
+    --entrypoint sh "$CLIENT_IMAGE" -c '
       mc alias set local http://s3browser-minio:9000 minioadmin minioadmin >/dev/null
       mkdir -p /tmp/many && cd /tmp/many
       for i in $(seq 1 1200); do printf "obj %04d" $i > file-$(printf "%04d" $i).txt; done

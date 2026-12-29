@@ -1,9 +1,6 @@
 //! Integration tests against a local MinIO.
 //!
-//! Start one with:
-//!   docker run -d --name s3browser-minio -p 9000:9000 \
-//!     -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
-//!     minio/minio server /data
+//! Start one with `scripts/minio-dev.sh start --large`.
 //!
 //! Tests skip themselves when nothing is listening, so `cargo test` stays green
 //! on a machine without Docker.
